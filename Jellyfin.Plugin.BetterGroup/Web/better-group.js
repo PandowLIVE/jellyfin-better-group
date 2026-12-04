@@ -305,7 +305,7 @@
     // ------------------------------------------------------------------ browser app
 
     if (window.__betterGroup) return;
-    window.__betterGroup = { version: '1.0.0', core: rootScope.__betterGroupCore };
+    window.__betterGroup = { version: '1.0.1', core: rootScope.__betterGroupCore };
 
     const ROUTE = 'bettergroup';
     const JOIN_STORAGE_KEY = 'bg_join';
@@ -1303,6 +1303,19 @@ html.bg-viewer-locked [data-action="skip"] {
         });
     }
 
+    function detailIconButton(cls, iconName, label, onClick) {
+        return h('button', {
+            is: 'emby-button',
+            type: 'button',
+            class: 'button-flat detailButton emby-button ' + cls,
+            title: label,
+            'aria-label': label,
+            onclick: onClick,
+        },
+        h('div', { class: 'detailButton-content' },
+            h('span', { class: 'material-icons detailButton-icon ' + iconName, 'aria-hidden': 'true' })));
+    }
+
     function ensureDetailPageButtons() {
         const r = route();
         if (r.path !== 'details') return;
@@ -1311,25 +1324,25 @@ html.bg-viewer-locked [data-action="skip"] {
         const page = activePage();
         if (!page) return;
         const container = page.querySelector('.mainDetailButtons, .detailButtons');
-        if (!container || container.querySelector('.bg-detail-btn')) return;
+        if (!container) return;
 
-        const createBtn = h('button', {
-            type: 'button',
-            class: 'emby-button raised button-flat detailButton bg-detail-btn',
-            onclick: () => createPartyForItem(itemId),
-        }, icon('groups'), h('span', null, t('watchTogether')));
-        container.append(createBtn);
+        const moreBtn = container.querySelector('.btnMoreCommands');
+        const insert = (btn) => { if (moreBtn) moreBtn.before(btn); else container.append(btn); };
 
+        if (!container.querySelector('.bg-detail-btn')) {
+            insert(detailIconButton('bg-detail-btn', 'groups', t('watchTogether'), () => createPartyForItem(itemId)));
+        }
+
+        const existingQueue = container.querySelector('.bg-detail-queue-btn');
         if (state.room && isHost()) {
-            const queueBtn = h('button', {
-                type: 'button',
-                class: 'emby-button raised button-flat detailButton bg-detail-queue-btn',
-                onclick: async () => {
+            if (!existingQueue) {
+                insert(detailIconButton('bg-detail-queue-btn', 'playlist_add', t('queueInGroup'), async () => {
                     await sendCommand('queueAdd', { itemId });
                     toast(t('queuedNotice'));
-                },
-            }, icon('playlist_add'), h('span', null, t('queueInGroup')));
-            container.append(queueBtn);
+                }));
+            }
+        } else if (existingQueue) {
+            existingQueue.remove();
         }
     }
 
