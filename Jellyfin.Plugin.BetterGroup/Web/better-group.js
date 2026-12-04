@@ -337,7 +337,7 @@
     // ------------------------------------------------------------------ browser app
 
     if (window.__betterGroup) return;
-    window.__betterGroup = { version: '1.0.2', core: rootScope.__betterGroupCore };
+    window.__betterGroup = { version: '1.0.3', core: rootScope.__betterGroupCore };
 
     const ROUTE = 'bettergroup';
     const JOIN_STORAGE_KEY = 'bg_join';

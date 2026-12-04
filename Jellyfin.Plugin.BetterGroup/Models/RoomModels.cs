@@ -70,6 +70,7 @@ public sealed class GroupRoom
     public string HostUsername { get; set; } = string.Empty;
     public long? HostDisconnectedAtMs { get; set; }
     public bool IsPublic { get; set; } = true;
+    public bool HasHadMembers { get; set; }
     public long CreatedAtMs { get; init; }
     public long LastActivityAtMs { get; set; }
 

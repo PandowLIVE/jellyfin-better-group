@@ -27,7 +27,7 @@ public sealed class RoomManager
     private const string JoinAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     private const int CoordinatedStartLeadMs = 350;
     private const int StallResumeLeadMs = 250;
-    private const long EmptyRoomExpiryMs = 10 * 60 * 1000;
+    private const long UnjoinedRoomExpiryMs = 15 * 1000;
 
     private readonly ConcurrentDictionary<string, GroupRoom> _roomsByCode = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, IRoomSubscriber> _subscribers = new(StringComparer.Ordinal);
@@ -63,12 +63,20 @@ public sealed class RoomManager
         _subscribers[connectionId] = subscriber;
     }
 
+    public async Task LeaveCurrentRoomAsync(string connectionId)
+    {
+        if (_roomByConnection.TryRemove(connectionId, out var code) && _roomsByCode.TryGetValue(code, out var room))
+        {
+            await LeaveRoomInternalAsync(room, connectionId, explicitLeave: true).ConfigureAwait(false);
+        }
+    }
+
     public async Task UnregisterConnectionAsync(string connectionId)
     {
         _subscribers.TryRemove(connectionId, out _);
         if (_roomByConnection.TryRemove(connectionId, out var code) && _roomsByCode.TryGetValue(code, out var room))
         {
-            await LeaveRoomInternalAsync(room, connectionId).ConfigureAwait(false);
+            await LeaveRoomInternalAsync(room, connectionId, explicitLeave: false).ConfigureAwait(false);
         }
     }
 
@@ -140,6 +148,9 @@ public sealed class RoomManager
             segs = await _segments.GetSegmentsAsync(initialItemId.Value, ct).ConfigureAwait(false);
         }
 
+        // A user can only belong to one group at a time: remove from any previous room first.
+        await RemoveUserFromAllOtherRoomsAsync(hostUserId, excludeCode: null, keepConnectionId: null, ct).ConfigureAwait(false);
+
         var now = _clock.UtcNowMs;
         var code = GenerateUniqueCode();
         var room = new GroupRoom
@@ -184,17 +195,25 @@ public sealed class RoomManager
             throw new KeyNotFoundException("Watch party room not found.");
         }
 
-        // Remove previous room membership if switching rooms on the same socket.
-        if (_roomByConnection.TryGetValue(connectionId, out var prevCode)
-            && !string.Equals(prevCode, code, StringComparison.OrdinalIgnoreCase))
+        // Validate access before removing the user from any existing room.
+        if (room.CurrentItem is not null && !_catalog.CanUserAccessItem(userId, room.CurrentItem.ItemId))
         {
-            await UnregisterConnectionAsync(connectionId).ConfigureAwait(false);
+            throw new UnauthorizedAccessException("You do not have permission to view this library item.");
         }
+
+        // A user can only be in one group at a time across all connections/devices.
+        await RemoveUserFromAllOtherRoomsAsync(userId, excludeCode: code, keepConnectionId: connectionId, ct).ConfigureAwait(false);
 
         RoomSnapshot snap;
         await room.Gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            // Guard against room removal while waiting for the lock.
+            if (!_roomsByCode.ContainsKey(code))
+            {
+                throw new KeyNotFoundException("Watch party room not found.");
+            }
+
             if (room.CurrentItem is not null && !_catalog.CanUserAccessItem(userId, room.CurrentItem.ItemId))
             {
                 throw new UnauthorizedAccessException("You do not have permission to view this library item.");
@@ -224,6 +243,7 @@ public sealed class RoomManager
                 _ => MemberPhase.Loading
             };
 
+            room.HasHadMembers = true;
             room.Members[connectionId] = new RoomMember
             {
                 ConnectionId = connectionId,
@@ -939,7 +959,7 @@ public sealed class RoomManager
                     syncBridges = true;
                 }
 
-                if (room.Members.Count == 0 && now - room.LastActivityAtMs > EmptyRoomExpiryMs)
+                if (room.Members.Count == 0 && (room.HasHadMembers || now - room.LastActivityAtMs >= UnjoinedRoomExpiryMs))
                 {
                     remove = true;
                 }
@@ -948,19 +968,7 @@ public sealed class RoomManager
                          && now - room.HostDisconnectedAtMs.Value >= Config.HostDisconnectGraceSeconds * 1000L
                          && room.Members.Count > 0)
                 {
-                    var nextHost = room.Members.Values.OrderBy(m => m.LastSeenAtMs).First();
-                    room.HostUserId = nextHost.UserId;
-                    room.HostUsername = nextHost.Username;
-                    room.HostDisconnectedAtMs = null;
-                    foreach (var m in room.Members.Values)
-                    {
-                        m.IsHost = m.UserId == nextHost.UserId;
-                        if (m.IsHost && m.Phase == MemberPhase.DetachedLocal)
-                        {
-                            m.Phase = room.State == RoomState.Playing ? MemberPhase.Playing : MemberPhase.Ready;
-                        }
-                    }
-
+                    PromoteNextHostLocked(room);
                     broadcast = ToSnapshot(room);
                 }
             }
@@ -989,28 +997,152 @@ public sealed class RoomManager
         }
     }
 
-    private async Task LeaveRoomInternalAsync(GroupRoom room, string connectionId)
+    private async Task RemoveUserFromAllOtherRoomsAsync(
+        Guid userId,
+        string? excludeCode,
+        string? keepConnectionId,
+        CancellationToken ct)
+    {
+        foreach (var other in _roomsByCode.Values.ToList())
+        {
+            if (excludeCode is not null && string.Equals(other.JoinCode, excludeCode, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            List<string> removedConns = new();
+            RoomSnapshot? snap = null;
+            var barrierCompleted = false;
+            var removedRoom = false;
+
+            await other.Gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var matching = other.Members.Values
+                    .Where(m => m.UserId == userId)
+                    .Select(m => m.ConnectionId)
+                    .ToList();
+
+                if (matching.Count == 0)
+                {
+                    // Also remove any unjoined empty room created earlier by this same host.
+                    if (other.Members.Count == 0 && other.HostUserId == userId)
+                    {
+                        _roomsByCode.TryRemove(other.JoinCode, out _);
+                    }
+
+                    continue;
+                }
+
+                var wasHost = false;
+                foreach (var cid in matching)
+                {
+                    if (other.Members.Remove(cid, out var m))
+                    {
+                        wasHost |= m.IsHost;
+                        _roomByConnection.TryRemove(cid, out _);
+                        removedConns.Add(cid);
+                    }
+                }
+
+                other.LastActivityAtMs = _clock.UtcNowMs;
+
+                if (other.Members.Count == 0)
+                {
+                    _roomsByCode.TryRemove(other.JoinCode, out _);
+                    removedRoom = true;
+                }
+                else
+                {
+                    if (wasHost && !other.Members.Values.Any(m => m.UserId == other.HostUserId))
+                    {
+                        PromoteNextHostLocked(other);
+                    }
+
+                    if (other.State == RoomState.Preparing && AllActiveMembersReadyLocked(other))
+                    {
+                        CompletePreparingLocked(other, _clock.UtcNowMs);
+                        barrierCompleted = true;
+                    }
+
+                    snap = ToSnapshot(other);
+                }
+            }
+            finally
+            {
+                other.Gate.Release();
+            }
+
+            foreach (var cid in removedConns)
+            {
+                if (!string.Equals(cid, keepConnectionId, StringComparison.Ordinal)
+                    && _subscribers.TryGetValue(cid, out var sub))
+                {
+                    try
+                    {
+                        await sub.SendKickedAsync("Switched to another watch party.", ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // ignore closed subscriber
+                    }
+                }
+            }
+
+            if (!removedRoom && snap is not null)
+            {
+                if (barrierCompleted)
+                {
+                    await BroadcastAndBridgeAsync(other, snap, startItem: false, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await BroadcastSnapshotAsync(other, snap, ct).ConfigureAwait(false);
+                }
+            }
+        }
+    }
+
+    private async Task LeaveRoomInternalAsync(GroupRoom room, string connectionId, bool explicitLeave)
     {
         RoomSnapshot? snap = null;
         var barrierCompleted = false;
+        var removedRoom = false;
         await room.Gate.WaitAsync().ConfigureAwait(false);
         try
         {
             if (room.Members.Remove(connectionId, out var removed))
             {
                 room.LastActivityAtMs = _clock.UtcNowMs;
-                if (removed.IsHost && !room.Members.Values.Any(m => m.UserId == room.HostUserId))
-                {
-                    room.HostDisconnectedAtMs = _clock.UtcNowMs;
-                }
 
-                if (room.State == RoomState.Preparing && room.Members.Count > 0 && AllActiveMembersReadyLocked(room))
+                if (room.Members.Count == 0)
                 {
-                    CompletePreparingLocked(room, _clock.UtcNowMs);
-                    barrierCompleted = true;
+                    _roomsByCode.TryRemove(room.JoinCode, out _);
+                    removedRoom = true;
+                    _logger.LogInformation("Better Group: removed empty room {Code}", room.JoinCode);
                 }
+                else
+                {
+                    if (removed.IsHost && !room.Members.Values.Any(m => m.UserId == room.HostUserId))
+                    {
+                        if (explicitLeave)
+                        {
+                            PromoteNextHostLocked(room);
+                        }
+                        else
+                        {
+                            room.HostDisconnectedAtMs = _clock.UtcNowMs;
+                        }
+                    }
 
-                snap = ToSnapshot(room);
+                    if (room.State == RoomState.Preparing && AllActiveMembersReadyLocked(room))
+                    {
+                        CompletePreparingLocked(room, _clock.UtcNowMs);
+                        barrierCompleted = true;
+                    }
+
+                    snap = ToSnapshot(room);
+                }
             }
         }
         finally
@@ -1018,7 +1150,7 @@ public sealed class RoomManager
             room.Gate.Release();
         }
 
-        if (snap is not null)
+        if (!removedRoom && snap is not null)
         {
             if (barrierCompleted)
             {
@@ -1027,6 +1159,27 @@ public sealed class RoomManager
             else
             {
                 await BroadcastSnapshotAsync(room, snap, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static void PromoteNextHostLocked(GroupRoom room)
+    {
+        if (room.Members.Count == 0)
+        {
+            return;
+        }
+
+        var nextHost = room.Members.Values.OrderBy(m => m.LastSeenAtMs).First();
+        room.HostUserId = nextHost.UserId;
+        room.HostUsername = nextHost.Username;
+        room.HostDisconnectedAtMs = null;
+        foreach (var m in room.Members.Values)
+        {
+            m.IsHost = m.UserId == nextHost.UserId;
+            if (m.IsHost && m.Phase == MemberPhase.DetachedLocal)
+            {
+                m.Phase = room.State == RoomState.Playing ? MemberPhase.Playing : MemberPhase.Ready;
             }
         }
     }

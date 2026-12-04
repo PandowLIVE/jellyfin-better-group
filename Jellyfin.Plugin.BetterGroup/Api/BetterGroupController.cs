@@ -514,7 +514,7 @@ public sealed class BetterGroupController : ControllerBase
                 return new { type = "state", room = snap };
             }
             case "leave":
-                await _rooms.UnregisterConnectionAsync(connId).ConfigureAwait(false);
+                await _rooms.LeaveCurrentRoomAsync(connId).ConfigureAwait(false);
                 return null;
             case "ready":
             {

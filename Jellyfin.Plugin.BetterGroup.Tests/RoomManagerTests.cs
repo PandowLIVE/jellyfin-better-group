@@ -358,4 +358,88 @@ public sealed class RoomManagerTests
         Assert.Equal(8_500, anchored.AnchorPositionMs);
         Assert.Equal(clock.UtcNowMs, anchored.AnchorServerTimeMs);
     }
+
+    [Fact]
+    public async Task UserCanOnlyBeInOneRoom_JoiningOrCreatingLeavesPreviousAndDeletesEmptyRoom()
+    {
+        var (mgr, _, catalog, _) = CreateHarness();
+        var aliceId = Guid.NewGuid();
+        var bobId = Guid.NewGuid();
+        var itemId = Guid.NewGuid();
+        catalog.Items[itemId] = new MediaQueueItem(itemId, "Movie", null, null, null, 5_000_000_000, null, null);
+
+        var aliceSub1 = new RecordingSubscriber();
+        mgr.RegisterSubscriber("c-alice-1", aliceSub1);
+
+        // Alice creates & joins Room A alone
+        var roomA = await mgr.CreateRoomAsync(aliceId, "Alice", itemId, "Room A", true);
+        await mgr.JoinRoomAsync(roomA.JoinCode, "c-alice-1", aliceId, "Alice", "dev-1");
+        Assert.Single(mgr.ListRooms(includePrivate: true));
+
+        // Bob creates & joins Room B
+        var roomB = await mgr.CreateRoomAsync(bobId, "Bob", itemId, "Room B", true);
+        await mgr.JoinRoomAsync(roomB.JoinCode, "c-bob-1", bobId, "Bob", "dev-b");
+        Assert.Equal(2, mgr.ListRooms(includePrivate: true).Count);
+
+        // Alice joins Room B from a second tab/connection -> Alice is removed from Room A AND empty Room A is deleted!
+        await mgr.JoinRoomAsync(roomB.JoinCode, "c-alice-2", aliceId, "Alice", "dev-2");
+        Assert.Null(await mgr.GetSnapshotAsync(roomA.JoinCode));
+        Assert.Single(aliceSub1.Kicks);
+        Assert.Single(mgr.ListRooms(includePrivate: true));
+
+        // Now Alice creates Room C -> Alice is removed from Room B (Bob stays in Room B), and Room C exists
+        var roomC = await mgr.CreateRoomAsync(aliceId, "Alice", itemId, "Room C", true);
+        await mgr.JoinRoomAsync(roomC.JoinCode, "c-alice-3", aliceId, "Alice", "dev-3");
+        var snapB = await mgr.GetSnapshotAsync(roomB.JoinCode);
+        Assert.NotNull(snapB);
+        Assert.Single(snapB!.Members);
+        Assert.Equal(bobId, snapB.Members[0].UserId);
+    }
+
+    [Fact]
+    public async Task RoomIsRemovedImmediately_WhenLastMemberLeavesOrDisconnects()
+    {
+        var (mgr, _, catalog, _) = CreateHarness();
+        var hostId = Guid.NewGuid();
+        var viewerId = Guid.NewGuid();
+        var itemId = Guid.NewGuid();
+        catalog.Items[itemId] = new MediaQueueItem(itemId, "Movie", null, null, null, 5_000_000_000, null, null);
+
+        var room = await mgr.CreateRoomAsync(hostId, "Host", itemId, null, true);
+        await mgr.JoinRoomAsync(room.JoinCode, "c-host", hostId, "Host", "d1");
+        await mgr.JoinRoomAsync(room.JoinCode, "c-view", viewerId, "Viewer", "d2");
+
+        // Host explicitly leaves -> Viewer is promoted to Host, room stays alive
+        await mgr.LeaveCurrentRoomAsync("c-host");
+        var afterHostLeave = await mgr.GetSnapshotAsync(room.JoinCode);
+        Assert.NotNull(afterHostLeave);
+        Assert.Equal(viewerId, afterHostLeave!.HostUserId);
+        Assert.Single(afterHostLeave.Members);
+
+        // Last remaining member disconnects -> room is removed immediately
+        await mgr.UnregisterConnectionAsync("c-view");
+        Assert.Null(await mgr.GetSnapshotAsync(room.JoinCode));
+        Assert.Empty(mgr.ListRooms(includePrivate: true));
+    }
+
+    [Fact]
+    public async Task UnjoinedCreatedRoom_ExpiresAfterGraceOrWhenHostCreatesAnother()
+    {
+        var (mgr, clock, catalog, _) = CreateHarness();
+        var hostId = Guid.NewGuid();
+        var itemId = Guid.NewGuid();
+        catalog.Items[itemId] = new MediaQueueItem(itemId, "Movie", null, null, null, 5_000_000_000, null, null);
+
+        var room1 = await mgr.CreateRoomAsync(hostId, "Host", itemId, "First", true);
+        var room2 = await mgr.CreateRoomAsync(hostId, "Host", itemId, "Second", true);
+
+        // Creating room2 immediately cleans up unjoined room1
+        Assert.Null(await mgr.GetSnapshotAsync(room1.JoinCode));
+        Assert.NotNull(await mgr.GetSnapshotAsync(room2.JoinCode));
+
+        // If nobody ever joins room2, TickAsync removes it after 15s
+        clock.Advance(15_100);
+        await mgr.TickAsync();
+        Assert.Null(await mgr.GetSnapshotAsync(room2.JoinCode));
+    }
 }
