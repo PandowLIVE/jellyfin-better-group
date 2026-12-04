@@ -1,0 +1,76 @@
+# Push a tag like v1.0.0 -> builds the plugin, publishes a GitHub release with the zip,
+# and adds the version to manifest.json (the Jellyfin plugin repository).
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+env:
+  TARGET_ABI: "10.11.0.0"
+  PROJECT: Jellyfin.Plugin.BetterGroup/Jellyfin.Plugin.BetterGroup.csproj
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Test
+        run: |
+          dotnet test Jellyfin.Plugin.BetterGroup.Tests/Jellyfin.Plugin.BetterGroup.Tests.csproj -c Release
+          node --test tests/sync-engine.test.mjs
+
+      - name: Version
+        id: v
+        run: echo "version=${GITHUB_REF_NAME#v}.0" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: |
+          V=${{ steps.v.outputs.version }}
+          dotnet publish "$PROJECT" -c Release -o dist -p:AssemblyVersion=$V -p:FileVersion=$V -p:Version=$V
+
+      - name: Package
+        id: pkg
+        run: |
+          ZIP="better-group_${{ steps.v.outputs.version }}.zip"
+          (cd dist && zip -j "../$ZIP" Jellyfin.Plugin.BetterGroup.dll)
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "md5=$(md5sum "$ZIP" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "${{ steps.pkg.outputs.zip }}" --title "Better Group $GITHUB_REF_NAME" --generate-notes
+
+      - name: Update manifest.json
+        env:
+          URL: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/${{ steps.pkg.outputs.zip }}
+        run: |
+          git fetch origin main && git checkout main
+          jq --arg v "${{ steps.v.outputs.version }}" \
+             --arg abi "$TARGET_ABI" \
+             --arg url "$URL" \
+             --arg md5 "${{ steps.pkg.outputs.md5 }}" \
+             --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+             --arg log "See https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}" \
+             '.[0].versions = ([{version:$v, changelog:$log, targetAbi:$abi, sourceUrl:$url, checksum:$md5, timestamp:$ts}]
+                               + (.[0].versions | map(select(.version != $v))))' \
+             manifest.json > manifest.tmp && mv manifest.tmp manifest.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifest.json
+          git commit -m "manifest: add ${{ steps.v.outputs.version }}"
+          git push origin main

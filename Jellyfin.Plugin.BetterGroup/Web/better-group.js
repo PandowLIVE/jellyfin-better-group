@@ -1,0 +1,1804 @@
+/*
+ * Better Group — Jellyfin synchronized Watch Party & Group Player client.
+ * Replaces built-in SyncPlay with NTP clock sync, 3-tier elastic playbackRate slewing,
+ * HLS transcode offset calibration, shareable invite lobbies, and strict host-only control.
+ */
+(function (rootScope) {
+    'use strict';
+
+    // ------------------------------------------------------------------ pure sync core (shared with Node tests)
+
+    const DEADBAND_MS = 20;
+    const MIN_RATE = 0.93;
+    const MAX_RATE = 1.08;
+    const RATE_GAIN = 0.13;
+    const HARD_SEEK_COOLDOWN_MS = 4000;
+    const BUFFER_MARGIN_SEC = 0.35;
+
+    function nowMonoMs() {
+        if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+            const origin = typeof performance.timeOrigin === 'number' ? performance.timeOrigin : Date.now();
+            return origin + performance.now();
+        }
+        return Date.now();
+    }
+
+    class ClockSync {
+        constructor(maxSamples = 8) {
+            this.maxSamples = maxSamples;
+            this.samples = [];
+            this.offsetMs = 0;
+            this.bestRttMs = 0;
+        }
+
+        recordSample(t0, t1, t2, t3) {
+            const rtt = Math.max(0, (t3 - t0) - (t2 - t1));
+            const offset = ((t1 - t0) + (t2 - t3)) / 2;
+            this.samples.push({ rtt, offset });
+            if (this.samples.length > this.maxSamples) {
+                this.samples.shift();
+            }
+            let best = this.samples[0];
+            for (let i = 1; i < this.samples.length; i++) {
+                if (this.samples[i].rtt < best.rtt) best = this.samples[i];
+            }
+            this.offsetMs = best.offset;
+            this.bestRttMs = Math.round(best.rtt);
+            return { rtt, offset: this.offsetMs };
+        }
+
+        serverNow(localMs = nowMonoMs()) {
+            return localMs + this.offsetMs;
+        }
+    }
+
+    class MediaClock {
+        constructor() {
+            this.itemId = null;
+            this.playMethod = 'DirectPlay';
+            this.offsetMs = 0;
+            this.hasHlsStartOffset = false;
+            this.lastCalibratedAtMs = 0;
+        }
+
+        reset(itemId = null) {
+            this.itemId = itemId;
+            this.playMethod = 'DirectPlay';
+            this.offsetMs = 0;
+            this.hasHlsStartOffset = false;
+            this.lastCalibratedAtMs = 0;
+        }
+
+        calibrateFromTicks(positionTicks, videoCurrentTimeSec, playMethod, itemId) {
+            if (typeof positionTicks !== 'number' || !Number.isFinite(positionTicks)) return;
+            if (itemId && this.itemId && itemId !== this.itemId) {
+                this.reset(itemId);
+            } else if (itemId && !this.itemId) {
+                this.itemId = itemId;
+            }
+            if (playMethod) this.playMethod = playMethod;
+
+            const mediaMs = positionTicks / 10000;
+            const videoMs = (Number.isFinite(videoCurrentTimeSec) ? videoCurrentTimeSec : 0) * 1000;
+            const candidate = mediaMs - videoMs;
+
+            // DirectPlay typically has ~0 offset; ignore tiny sub-40ms sampling jitter
+            if (this.playMethod === 'DirectPlay' && Math.abs(candidate) < 60 && !this.hasHlsStartOffset) {
+                this.offsetMs = 0;
+            } else {
+                this.offsetMs = candidate;
+            }
+            this.lastCalibratedAtMs = nowMonoMs();
+        }
+
+        calibrateFromHlsUrl(url, itemId) {
+            if (!url || typeof url !== 'string') return;
+            const m = /[?&]StartTimeTicks=(\d+)/i.exec(url);
+            if (!m) return;
+            const ticks = Number(m[1]);
+            if (!Number.isFinite(ticks)) return;
+            if (itemId && itemId !== this.itemId) this.reset(itemId);
+            this.playMethod = 'Transcode';
+            this.offsetMs = ticks / 10000;
+            this.hasHlsStartOffset = true;
+            this.lastCalibratedAtMs = nowMonoMs();
+        }
+
+        getMediaTimeMs(video) {
+            const t = video && Number.isFinite(video.currentTime) ? video.currentTime * 1000 : 0;
+            return Math.max(0, t + this.offsetMs);
+        }
+
+        toVideoTimeSec(mediaMs) {
+            return Math.max(0, (mediaMs - this.offsetMs) / 1000);
+        }
+    }
+
+    function computePlaybackRate(driftMs, maxSlewMs) {
+        const abs = Math.abs(driftMs);
+        if (abs <= DEADBAND_MS) return 1.0;
+        if (abs > maxSlewMs) return null;
+        const raw = 1.0 + RATE_GAIN * (driftMs / 1000);
+        const clamped = Math.max(MIN_RATE, Math.min(MAX_RATE, raw));
+        return Math.round(clamped * 200) / 200;
+    }
+
+    function isTimeBuffered(bufferedRanges, timeSec, headroomSec = BUFFER_MARGIN_SEC) {
+        if (!bufferedRanges || typeof bufferedRanges.length !== 'number') return false;
+        for (let i = 0; i < bufferedRanges.length; i++) {
+            const start = typeof bufferedRanges.start === 'function' ? bufferedRanges.start(i) : bufferedRanges[i].start;
+            const end = typeof bufferedRanges.end === 'function' ? bufferedRanges.end(i) : bufferedRanges[i].end;
+            if (timeSec >= start + 0.05 && timeSec + headroomSec <= end) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function computeTargetPositionMs(room, serverNowMs) {
+        if (!room) return 0;
+        if (room.state !== 'playing') return Math.max(0, room.anchorPositionMs || 0);
+        const elapsed = Math.max(0, serverNowMs - (room.anchorServerTimeMs || 0));
+        return Math.max(0, (room.anchorPositionMs || 0) + elapsed * (room.playbackSpeed || 1));
+    }
+
+    function chooseSyncAction(opts) {
+        const {
+            room,
+            serverNowMs,
+            mediaTimeMs,
+            playMethod,
+            maxDriftDirectMs = 3500,
+            maxDriftTranscodeMs = 5000,
+            bufferedRanges = null,
+            toVideoTimeSec = (ms) => ms / 1000,
+            lastHardSeekAtMs = 0,
+            localNowMs = nowMonoMs(),
+            detachedLocal = false,
+            isPaused = true,
+        } = opts;
+
+        if (!room || !room.currentItem || room.state === 'lobby') {
+            return { action: 'none', driftMs: 0 };
+        }
+
+        if (detachedLocal) {
+            return { action: isPaused ? 'none' : 'pause', rate: 1.0, driftMs: 0 };
+        }
+
+        const targetMs = computeTargetPositionMs(room, serverNowMs);
+        const targetVideoSec = toVideoTimeSec(targetMs);
+        const driftMs = targetMs - mediaTimeMs;
+
+        if (room.state === 'preparing' || room.state === 'paused' || room.state === 'buffering') {
+            if (!isPaused) return { action: 'pause', targetMs, targetVideoSec, rate: 1.0, driftMs };
+            if (Math.abs(driftMs) > 250 && isTimeBuffered(bufferedRanges, targetVideoSec, 0.1)) {
+                return { action: 'fastSeek', targetMs, targetVideoSec, rate: 1.0, driftMs };
+            }
+            return { action: 'none', targetMs, targetVideoSec, rate: 1.0, driftMs };
+        }
+
+        // room.state === 'playing'
+        if (room.anchorServerTimeMs > serverNowMs) {
+            const waitMs = Math.max(0, room.anchorServerTimeMs - serverNowMs);
+            return { action: 'scheduleStart', waitMs, targetMs: room.anchorPositionMs, targetVideoSec: toVideoTimeSec(room.anchorPositionMs), rate: 1.0, driftMs };
+        }
+
+        const isTranscode = playMethod && playMethod !== 'DirectPlay';
+        const maxSlewMs = isTranscode ? maxDriftTranscodeMs : maxDriftDirectMs;
+        const rate = computePlaybackRate(driftMs, maxSlewMs);
+
+        if (rate !== null) {
+            return { action: isPaused ? 'playAndSlew' : 'slew', rate, targetMs, targetVideoSec, driftMs };
+        }
+
+        if (isTimeBuffered(bufferedRanges, targetVideoSec, BUFFER_MARGIN_SEC)) {
+            return { action: 'fastSeek', targetMs, targetVideoSec, rate: 1.0, driftMs };
+        }
+
+        if (localNowMs - lastHardSeekAtMs >= HARD_SEEK_COOLDOWN_MS) {
+            return { action: 'hardSeek', targetMs, targetVideoSec, rate: 1.0, driftMs };
+        }
+
+        // Cooldown active: hold slightly clamped slew while stream catches up
+        return {
+            action: isPaused ? 'playAndSlew' : 'slew',
+            rate: driftMs > 0 ? MAX_RATE : MIN_RATE,
+            targetMs,
+            targetVideoSec,
+            driftMs,
+        };
+    }
+
+    const BLOCKED_VIEWER_KEYS = new Set([
+        'ArrowLeft', 'ArrowRight', 'Home', 'End',
+        'MediaTrackNext', 'MediaTrackPrevious', 'MediaFastForward', 'MediaRewind'
+    ]);
+
+    function isBlockedViewerSeekKey(e) {
+        if (!e) return false;
+        const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) {
+            return false;
+        }
+        const key = e.key || '';
+        if (BLOCKED_VIEWER_KEYS.has(key)) return true;
+        const lower = key.toLowerCase();
+        if (lower === 'j' || lower === 'l') return true;
+        if ((lower === 'n' || lower === 'p') && e.shiftKey) return true;
+        if (/^[0-9]$/.test(key) && !e.ctrlKey && !e.metaKey && !e.altKey) return true;
+        return false;
+    }
+
+    /**
+     * Pure state controller governing Host vs Viewer input semantics so both browser DOM
+     * and Node.js unit tests share exact behavior.
+     */
+    class ViewerController {
+        constructor({ isHost, onRoomCommand, onLocalDetached, onRevertSeek }) {
+            this.isHost = !!isHost;
+            this.detachedLocal = false;
+            this.onRoomCommand = onRoomCommand || (() => {});
+            this.onLocalDetached = onLocalDetached || (() => {});
+            this.onRevertSeek = onRevertSeek || (() => {});
+        }
+
+        setRole(isHost) {
+            this.isHost = !!isHost;
+            if (this.isHost && this.detachedLocal) {
+                this.detachedLocal = false;
+                this.onLocalDetached(false);
+            }
+        }
+
+        handleUserPause(mediaTimeMs) {
+            if (this.isHost) {
+                this.onRoomCommand('pause', { positionMs: mediaTimeMs });
+                return { scope: 'room', detachedLocal: false };
+            }
+            this.detachedLocal = true;
+            this.onLocalDetached(true);
+            return { scope: 'local', detachedLocal: true };
+        }
+
+        handleUserPlay(mediaTimeMs) {
+            if (this.isHost) {
+                this.onRoomCommand('play', { positionMs: mediaTimeMs });
+                return { scope: 'room', detachedLocal: false };
+            }
+            if (this.detachedLocal) {
+                this.detachedLocal = false;
+                this.onLocalDetached(false);
+            }
+            return { scope: 'localResync', detachedLocal: false };
+        }
+
+        handleUserSeek(targetMediaMs, authoritativeMediaMs) {
+            if (this.isHost) {
+                this.onRoomCommand('seek', { positionMs: targetMediaMs });
+                return { allowed: true, revertedToMs: null };
+            }
+            this.onRevertSeek(authoritativeMediaMs);
+            return { allowed: false, revertedToMs: authoritativeMediaMs };
+        }
+    }
+
+    rootScope.__betterGroupCore = {
+        ClockSync,
+        MediaClock,
+        computePlaybackRate,
+        isTimeBuffered,
+        computeTargetPositionMs,
+        chooseSyncAction,
+        isBlockedViewerSeekKey,
+        ViewerController,
+        DEADBAND_MS,
+        MIN_RATE,
+        MAX_RATE,
+        HARD_SEEK_COOLDOWN_MS,
+    };
+
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+        return;
+    }
+
+    // ------------------------------------------------------------------ browser app
+
+    if (window.__betterGroup) return;
+    window.__betterGroup = { version: '1.0.0', core: rootScope.__betterGroupCore };
+
+    const ROUTE = 'bettergroup';
+    const JOIN_STORAGE_KEY = 'bg_join';
+    const DEVICE_STORAGE_KEY = 'bg_device_id';
+    const SYNC_TICK_MS = 250;
+    const TELEMETRY_TICK_MS = 1000;
+    const UI_TICK_MS = 600;
+
+    // ------------------------------------------------------------------ i18n
+
+    const I18N = {
+        en: {
+            watchParty: 'Watch Party',
+            watchTogether: 'Watch Together',
+            queueInGroup: 'Queue in Group',
+            joinParty: 'Join Watch Party',
+            joinCodePlaceholder: 'Enter 6-letter room code…',
+            createParty: 'Create Watch Party',
+            pickMediaTitle: 'Pick something to watch',
+            pickMediaEmpty: 'Open any movie or episode page and click "Watch Together", or start a room from Continue Watching below.',
+            publicRooms: 'Active Watch Parties',
+            noPublicRooms: 'No public watch parties right now.',
+            copyInvite: 'Copy Invite Link',
+            inviteCopied: 'Invite link copied!',
+            startParty: 'Start Watch Party',
+            readyAndJoin: 'Ready & Join Stream',
+            leaveParty: 'Leave',
+            closeParty: 'End Party',
+            host: 'Host',
+            viewer: 'Viewer',
+            participants: 'Participants ({n})',
+            upNext: 'Up Next ({n})',
+            noQueue: 'Queue is empty.',
+            skipIntroGroup: 'Skip Intro (Group)',
+            skipRecapGroup: 'Skip Recap (Group)',
+            skipOutroGroup: 'Next Episode (Group)',
+            pauseForMe: 'Pause for Me',
+            resumeLive: 'Resume & Sync to Live',
+            resyncNow: 'Re-sync',
+            pausedLocally: 'Paused locally (only for you)',
+            viewerLockHint: 'Only the host can seek or skip.',
+            tvBridge: 'TV / App Bridge',
+            noBridge: 'This browser only',
+            makeHost: 'Make Host',
+            kick: 'Remove',
+            syncOk: 'Synced',
+            syncSlewing: 'Adjusting',
+            syncBuffering: 'Buffering',
+            syncPreparing: 'Preparing',
+            syncPaused: 'Paused',
+            syncLobby: 'In Lobby',
+            onlyHostError: 'Only the group host controls playback.',
+            roomClosed: 'Watch party ended.',
+            statusConnecting: 'Connecting…',
+            statusSse: 'Connected (SSE)',
+            statusWs: 'Connected',
+            continueWatching: 'From Continue Watching & Latest',
+            joinAction: 'Join',
+            playNow: 'Play now',
+            remove: 'Remove',
+            kickedNotice: 'Removed from Watch Party: {reason}',
+            queuedNotice: 'Added to Watch Party queue',
+            prevEp: 'Previous',
+            nextEp: 'Next',
+        },
+        fr: {
+            watchParty: 'Watch Party',
+            watchTogether: 'Regarder ensemble',
+            queueInGroup: 'Ajouter au groupe',
+            joinParty: 'Rejoindre une Watch Party',
+            joinCodePlaceholder: 'Code du salon (6 caractères)…',
+            createParty: 'Créer un salon',
+            pickMediaTitle: 'Choisir un média',
+            pickMediaEmpty: 'Ouvrez la fiche d\'un film ou d\'un épisode et cliquez sur « Regarder ensemble ».',
+            publicRooms: 'Watch Parties actives',
+            noPublicRooms: 'Aucun salon public en cours.',
+            copyInvite: 'Copier le lien d\'invitation',
+            inviteCopied: 'Lien d\'invitation copié !',
+            startParty: 'Lancer la lecture',
+            readyAndJoin: 'Prêt · Rejoindre le flux',
+            leaveParty: 'Quitter',
+            closeParty: 'Terminer',
+            host: 'Hôte',
+            viewer: 'Spectateur',
+            participants: 'Participants ({n})',
+            upNext: 'À suivre ({n})',
+            noQueue: 'La file est vide.',
+            skipIntroGroup: 'Passer l\'intro (Groupe)',
+            skipRecapGroup: 'Passer le récap (Groupe)',
+            skipOutroGroup: 'Épisode suivant (Groupe)',
+            pauseForMe: 'Pause locale',
+            resumeLive: 'Reprendre en direct',
+            resyncNow: 'Resynchroniser',
+            pausedLocally: 'En pause (pour vous uniquement)',
+            viewerLockHint: 'Seul l\'hôte peut avancer ou reculer.',
+            tvBridge: 'Passerelle TV / App',
+            noBridge: 'Ce navigateur uniquement',
+            makeHost: 'Nommer hôte',
+            kick: 'Exclure',
+            syncOk: 'Synchronisé',
+            syncSlewing: 'Ajustement',
+            syncBuffering: 'Mémoire tampon',
+            syncPreparing: 'Préparation',
+            syncPaused: 'En pause',
+            syncLobby: 'Dans le salon',
+            onlyHostError: 'Seul l\'hôte contrôle la lecture.',
+            roomClosed: 'La Watch Party est terminée.',
+            statusConnecting: 'Connexion…',
+            statusSse: 'Connecté (SSE)',
+            statusWs: 'Connecté',
+            continueWatching: 'Reprendre la lecture & Nouveautés',
+            joinAction: 'Rejoindre',
+            playNow: 'Lire maintenant',
+            remove: 'Retirer',
+            kickedNotice: 'Retiré du salon : {reason}',
+            queuedNotice: 'Ajouté à la file du groupe',
+            prevEp: 'Précédent',
+            nextEp: 'Suivant',
+        },
+        es: {
+            watchParty: 'Watch Party',
+            watchTogether: 'Ver juntos',
+            queueInGroup: 'Añadir al grupo',
+            joinParty: 'Unirse a Watch Party',
+            copyInvite: 'Copiar enlace',
+            inviteCopied: '¡Enlace copiado!',
+            startParty: 'Iniciar reproducción',
+            readyAndJoin: 'Listo · Unirse',
+            leaveParty: 'Salir',
+            closeParty: 'Cerrar sala',
+            skipIntroGroup: 'Saltar intro (Grupo)',
+            pauseForMe: 'Pausar para mí',
+            resumeLive: 'Reanudar en vivo',
+            viewerLockHint: 'Solo el anfitrión puede adelantar o retroceder.',
+            syncOk: 'Sincronizado',
+        },
+        de: {
+            watchParty: 'Watch Party',
+            watchTogether: 'Zusammen schauen',
+            queueInGroup: 'Zur Gruppe hinzufügen',
+            joinParty: 'Watch Party beitreten',
+            copyInvite: 'Einladungslink kopieren',
+            inviteCopied: 'Einladungslink kopiert!',
+            startParty: 'Wiedergabe starten',
+            readyAndJoin: 'Bereit & Beitreten',
+            leaveParty: 'Verlassen',
+            closeParty: 'Beenden',
+            skipIntroGroup: 'Intro überspringen (Gruppe)',
+            pauseForMe: 'Für mich pausieren',
+            resumeLive: 'Live fortsetzen',
+            viewerLockHint: 'Nur der Host kann spulen oder überspringen.',
+            syncOk: 'Synchron',
+        },
+    };
+
+    function locale() {
+        return document.documentElement.getAttribute('lang') || navigator.language || 'en';
+    }
+    function langCode() {
+        const two = locale().split(/[-_]/)[0].toLowerCase();
+        return I18N[two] ? two : 'en';
+    }
+    function t(key, vars) {
+        const dict = I18N[langCode()] || I18N.en;
+        let s = dict[key] != null ? dict[key] : I18N.en[key];
+        if (s == null) return key;
+        return String(s).replace(/\{(\w+)\}/g, (_, k) => (vars && vars[k] != null ? vars[k] : ''));
+    }
+
+    // ------------------------------------------------------------------ styles
+
+    const CSS = `
+html.bg-replace-syncplay .headerSyncPlayButton:not(.bg-headerButton),
+html.bg-replace-syncplay .btnSyncPlay:not(.bg-osdButton),
+html.bg-replace-syncplay .syncPlayMenuButton { display: none !important; }
+
+html.bg-viewer-locked .osdPositionSlider,
+html.bg-viewer-locked .osdPositionSliderContainer,
+html.bg-viewer-locked .sliderBubble,
+html.bg-viewer-locked .btnRewind,
+html.bg-viewer-locked .btnFastForward,
+html.bg-viewer-locked .btnPreviousTrack,
+html.bg-viewer-locked .btnNextTrack,
+html.bg-viewer-locked .skip-button,
+html.bg-viewer-locked [data-action="skip"] {
+    pointer-events: none !important;
+    cursor: not-allowed !important;
+    opacity: 0.45 !important;
+}
+
+.bg-headerButton { position: relative; }
+.bg-header-dot {
+    position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%;
+    background: #2ecc71; box-shadow: 0 0 0 2px rgba(0,0,0,.6); display: none;
+}
+.bg-headerButton.bg-in-room .bg-header-dot { display: block; }
+
+.bg-osdButton { position: relative; display: inline-flex !important; align-items: center; gap: .35em; }
+.bg-osd-pill {
+    font-size: .72em; font-weight: 600; padding: .15em .45em; border-radius: 999px;
+    background: rgba(46, 204, 113, .22); color: #7ef2ad; white-space: nowrap;
+}
+.bg-osd-pill.warn { background: rgba(241, 196, 15, .25); color: #f9dc6d; }
+.bg-osd-pill.local { background: rgba(52, 152, 219, .28); color: #8ad3ff; }
+
+.bg-hud-panel {
+    position: fixed; right: 1.25em; bottom: 5.5em; z-index: 2147483000;
+    width: min(370px, 92vw); max-height: 75vh; overflow-y: auto;
+    background: rgba(18, 20, 26, .94); backdrop-filter: blur(14px); color: #fff;
+    border: 1px solid rgba(255,255,255,.14); border-radius: .75em; padding: 1em;
+    box-shadow: 0 12px 36px rgba(0,0,0,.55); font-size: .92em;
+}
+.bg-hud-head { display: flex; align-items: center; justify-content: space-between; gap: .5em; margin-bottom: .75em; }
+.bg-hud-title { font-weight: 700; font-size: 1.05em; display: flex; align-items: center; gap: .4em; }
+.bg-hud-code { font-family: monospace; background: rgba(255,255,255,.12); padding: .15em .45em; border-radius: .3em; letter-spacing: .08em; }
+.bg-hud-actions { display: flex; flex-wrap: wrap; gap: .45em; margin: .7em 0; }
+.bg-hud-peers { display: flex; flex-direction: column; gap: .35em; margin-top: .5em; }
+.bg-hud-peer { display: flex; align-items: center; justify-content: space-between; gap: .5em; padding: .35em .55em; border-radius: .4em; background: rgba(255,255,255,.06); font-size: .88em; }
+
+.bg-float-btn {
+    position: fixed; right: 1.5em; bottom: 7.5em; z-index: 2147482900;
+    display: inline-flex; align-items: center; gap: .45em; padding: .75em 1.2em;
+    border: 1px solid rgba(255,255,255,.25); border-radius: 999px;
+    background: rgba(0, 164, 220, .92); color: #fff; font-weight: 700; cursor: pointer;
+    box-shadow: 0 8px 24px rgba(0,0,0,.45);
+}
+.bg-float-btn.local { left: 50%; right: auto; transform: translateX(-50%); bottom: 6.5em; background: rgba(26, 115, 232, .94); }
+
+.bg-page { max-width: 1120px; margin: 0 auto; padding: 1em 1.5em 4em; }
+.bg-hero { position: relative; border-radius: .65em; overflow: hidden; background: #181a20 center/cover no-repeat; margin-bottom: 1.5em; border: 1px solid rgba(255,255,255,.1); }
+.bg-hero::after { content: ''; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(16,18,24,.35), rgba(16,18,24,.94)); }
+.bg-hero-inner { position: relative; z-index: 1; display: flex; gap: 1.4em; align-items: flex-end; padding: 2em 1.5em 1.5em; color: #fff; flex-wrap: wrap; }
+.bg-hero-poster { width: 120px; height: 180px; border-radius: .4em; background: #262933 center/cover no-repeat; flex: 0 0 auto; box-shadow: 0 6px 20px rgba(0,0,0,.5); }
+.bg-hero-meta { flex: 1 1 260px; min-width: 0; }
+.bg-hero-meta h2 { margin: 0 0 .25em; font-size: 1.65em; }
+.bg-sub { opacity: .82; margin-bottom: .9em; }
+.bg-btn-row { display: flex; flex-wrap: wrap; gap: .55em; align-items: center; }
+.bg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1.25em; }
+.bg-card { background: rgba(128,128,128,.1); border: 1px solid rgba(128,128,128,.18); border-radius: .55em; padding: 1.1em; }
+.bg-card h3 { margin: 0 0 .75em; font-size: 1.08em; }
+.bg-row { display: flex; align-items: center; justify-content: space-between; gap: .6em; padding: .5em .65em; border-radius: .38em; background: rgba(128,128,128,.1); margin-bottom: .45em; }
+.bg-badge { font-size: .78em; padding: .15em .5em; border-radius: 999px; background: rgba(0,164,220,.22); color: #74d4ff; font-weight: 600; }
+.bg-badge.ok { background: rgba(46,204,113,.2); color: #7ef2ad; }
+.bg-badge.warn { background: rgba(241,196,15,.2); color: #f9dc6d; }
+.bg-badge.host { background: rgba(230,126,34,.25); color: #ffb978; }
+.bg-toast {
+    position: fixed; left: 50%; bottom: calc(2em + env(safe-area-inset-bottom, 0px));
+    z-index: 2147483500; transform: translateX(-50%); max-width: 90vw;
+    padding: .75em 1.25em; border-radius: .35em; background: #262a33; color: #fff;
+    box-shadow: 0 .35em 1.2em rgba(0,0,0,.45);
+}
+.bg-toast.err { background: #a12222; }
+.bg-join-bar { display: flex; flex-wrap: wrap; gap: .6em; align-items: center; margin-bottom: 1em; }
+.bg-join-bar input { flex: 1 1 220px; min-width: 0; }
+.bg-media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: .85em; margin-top: .75em; }
+.bg-pick-card { cursor: pointer; border-radius: .4em; overflow: hidden; background: rgba(128,128,128,.12); border: 1px solid rgba(128,128,128,.18); transition: transform .15s; text-align: left; padding: 0; color: inherit; }
+.bg-pick-card:hover, .bg-pick-card:focus-visible { transform: translateY(-2px); outline: 2px solid #00a4dc; }
+.bg-pick-img { width: 100%; aspect-ratio: 2/3; background: #222 center/cover no-repeat; }
+.bg-pick-title { padding: .45em .55em; font-size: .88em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+@media (max-width: 600px) {
+    .bg-page { padding: .75em .85em 4em; }
+    .bg-hero-poster { width: 84px; height: 126px; }
+    .bg-hud-panel { right: .5em; left: .5em; width: auto; bottom: 5em; }
+}
+`;
+
+    // ------------------------------------------------------------------ DOM / API helpers
+
+    function h(tag, attrs, ...children) {
+        const node = document.createElement(tag);
+        for (const [k, v] of Object.entries(attrs || {})) {
+            if (v == null || v === false) continue;
+            if (k === 'class') node.className = v;
+            else if (k === 'style') node.style.cssText = v;
+            else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+            else node.setAttribute(k, v === true ? '' : v);
+        }
+        for (const c of children.flat()) {
+            if (c == null || c === false) continue;
+            node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+        }
+        if ((node.tagName === 'BUTTON' || node.tagName === 'A')
+            && /\b(emby-button|paper-icon-button-light)\b/.test(node.className)
+            && document.documentElement.classList.contains('layout-tv')) {
+            node.classList.add('show-focus');
+        }
+        return node;
+    }
+
+    const icon = (name) => h('span', { class: 'material-icons ' + name, 'aria-hidden': 'true' });
+
+    function toast(msg, kind) {
+        document.querySelectorAll('.bg-toast').forEach((n) => n.remove());
+        const host = document.fullscreenElement || document.body;
+        const el = h('div', { class: 'bg-toast ' + (kind || ''), role: 'status' }, msg);
+        host.append(el);
+        setTimeout(() => el.remove(), 4000);
+    }
+
+    function api() { return window.ApiClient; }
+
+    function getDeviceId() {
+        const client = api();
+        if (client && typeof client.deviceId === 'function' && client.deviceId()) {
+            return client.deviceId();
+        }
+        let id = localStorage.getItem(DEVICE_STORAGE_KEY);
+        if (!id) {
+            id = 'bg-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+            localStorage.setItem(DEVICE_STORAGE_KEY, id);
+        }
+        return id;
+    }
+
+    async function callApi(path, opts = {}) {
+        const client = api();
+        const url = client.getUrl(path, opts.query);
+        const headers = {
+            Authorization: 'MediaBrowser Token="' + client.accessToken() + '"',
+            Accept: 'application/json',
+        };
+        if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+        const res = await fetch(url, {
+            method: opts.method || 'GET',
+            headers,
+            body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        });
+        let data = null;
+        try { data = await res.json(); } catch (e) { /* empty */ }
+        if (!res.ok) {
+            const err = new Error((data && (data.message || data.Message)) || 'HTTP ' + res.status);
+            err.status = res.status;
+            throw err;
+        }
+        return data;
+    }
+
+    function route() {
+        const raw = (location.hash || '').replace(/^#!?\/?/, '');
+        const qi = raw.indexOf('?');
+        const path = (qi < 0 ? raw : raw.slice(0, qi)).replace(/\.html$/, '').toLowerCase();
+        return { path, params: new URLSearchParams(qi < 0 ? '' : raw.slice(qi + 1)) };
+    }
+
+    function activePage() {
+        const pages = [...document.querySelectorAll('.mainAnimatedPage, [data-role="page"]')]
+            .filter((p) => !p.classList.contains('hide') && p.getClientRects().length > 0);
+        return pages[pages.length - 1] || null;
+    }
+
+    function fmtMs(ms) {
+        const total = Math.max(0, Math.floor((ms || 0) / 1000));
+        const hPart = Math.floor(total / 3600);
+        const mPart = Math.floor((total % 3600) / 60);
+        const sPart = total % 60;
+        const pad = (n) => String(n).padStart(2, '0');
+        return hPart > 0 ? `${hPart}:${pad(mPart)}:${pad(sPart)}` : `${mPart}:${pad(sPart)}`;
+    }
+
+    function itemImageUrl(itemId, kind, tag) {
+        const client = api();
+        if (!client || !itemId) return '';
+        return client.getUrl('Items/' + itemId + '/Images/' + kind, {
+            maxWidth: kind === 'Backdrop' ? 1280 : 400,
+            tag: tag || undefined,
+        });
+    }
+
+    function inviteUrlFor(code) {
+        const base = (cfg && cfg.publicBaseUrl) ? cfg.publicBaseUrl : (location.origin + location.pathname.replace(/\/web\/.*$/i, ''));
+        return base.replace(/\/$/, '') + '/BetterGroup/Join/' + encodeURIComponent(code);
+    }
+
+    function unlockMediaAudio() {
+        try {
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            if (Ctx) {
+                const ctx = new Ctx();
+                if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                gain.gain.value = 0.0001;
+                osc.connect(gain);
+                gain.connect(ctx.destination);
+                osc.start();
+                osc.stop(ctx.currentTime + 0.02);
+            }
+        } catch (e) { /* ignore */ }
+    }
+
+    // ------------------------------------------------------------------ state & transport
+
+    let cfg = null;
+    const clockSync = new ClockSync(8);
+    const mediaClock = new MediaClock();
+
+    const state = {
+        room: null,
+        connectionId: null,
+        transportMode: 'disconnected', // 'ws' | 'sse' | 'disconnected'
+        ws: null,
+        sse: null,
+        wsFailures: 0,
+        reconnectDelayMs: 1000,
+        reconnectTimer: null,
+        hudOpen: false,
+        lastDriftMs: 0,
+        lastHardSeekAtMs: 0,
+        lastLaunchItemId: null,
+        lastLaunchEpoch: -1,
+        scheduledStartTimer: null,
+        programmaticKind: null,
+        programmaticUntil: 0,
+        lastValidMediaMs: 0,
+        hostSeekDebounce: null,
+        devices: [],
+        lobbyPicks: [],
+        publicRooms: [],
+        lastUiSig: '',
+    };
+
+    const viewerCtrl = new ViewerController({
+        isHost: false,
+        onRoomCommand: (type, payload) => sendCommand(type, payload),
+        onLocalDetached: (detached) => {
+            if (state.room) sendCommand('detached', { detached });
+            renderVideoOverlays();
+            renderLobbyIfActive(true);
+        },
+        onRevertSeek: (authoritativeMs) => {
+            const v = currentVideo();
+            if (!v) return;
+            withProgrammaticGuard('seek', () => {
+                v.currentTime = mediaClock.toVideoTimeSec(authoritativeMs);
+            });
+            toast(t('viewerLockHint'));
+        },
+    });
+
+    function isHost() {
+        return !!(state.room && cfg && state.room.hostUserId === cfg.userId);
+    }
+
+    function withProgrammaticGuard(kind, fn) {
+        state.programmaticKind = kind;
+        state.programmaticUntil = nowMonoMs() + 450;
+        try {
+            return fn();
+        } finally {
+            setTimeout(() => {
+                if (nowMonoMs() >= state.programmaticUntil - 50) {
+                    state.programmaticKind = null;
+                }
+            }, 460);
+        }
+    }
+
+    function isProgrammatic(kind) {
+        return nowMonoMs() <= state.programmaticUntil && (!kind || state.programmaticKind === kind || state.programmaticKind === 'all');
+    }
+
+    async function sendCommand(type, payload = {}) {
+        if (!state.room && type !== 'join') return;
+        const msg = Object.assign({ type, code: state.room ? state.room.joinCode : payload.code }, payload);
+        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+            state.ws.send(JSON.stringify(msg));
+            return;
+        }
+        if (state.transportMode === 'sse' && state.connectionId) {
+            try {
+                await callApi('BetterGroup/Command', {
+                    method: 'POST',
+                    query: { connectionId: state.connectionId },
+                    body: msg,
+                });
+            } catch (e) {
+                toast(e.message, 'err');
+            }
+        }
+    }
+
+    function startPingBurst() {
+        for (let i = 0; i < 5; i++) {
+            setTimeout(() => {
+                if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+                    state.ws.send(JSON.stringify({ type: 'ping', t0: nowMonoMs() }));
+                }
+            }, i * 120);
+        }
+    }
+
+    async function connectRealtime() {
+        if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
+        if (state.sse) return;
+
+        let ticketRes;
+        try {
+            ticketRes = await callApi('BetterGroup/Ticket', { method: 'POST', query: { deviceId: getDeviceId() } });
+        } catch (e) {
+            scheduleReconnect();
+            return;
+        }
+
+        const ticket = ticketRes.ticket;
+        if (state.wsFailures < 2 && typeof WebSocket !== 'undefined') {
+            const wsUrl = api().getUrl('BetterGroup/ws', { ticket }).replace(/^http/i, 'ws');
+            try {
+                const ws = new WebSocket(wsUrl);
+                state.ws = ws;
+                let opened = false;
+                ws.onopen = () => {
+                    opened = true;
+                    state.wsFailures = 0;
+                    state.reconnectDelayMs = 1000;
+                    state.transportMode = 'ws';
+                    startPingBurst();
+                    if (state.room) {
+                        ws.send(JSON.stringify({ type: 'join', code: state.room.joinCode, deviceId: getDeviceId() }));
+                    }
+                    renderLobbyIfActive(true);
+                };
+                ws.onmessage = (ev) => {
+                    try { handleServerMessage(JSON.parse(ev.data)); } catch (e) { /* ignore */ }
+                };
+                ws.onclose = () => {
+                    state.ws = null;
+                    if (!opened) state.wsFailures++;
+                    state.transportMode = 'disconnected';
+                    scheduleReconnect();
+                };
+                ws.onerror = () => {
+                    if (!opened) state.wsFailures++;
+                };
+                return;
+            } catch (e) {
+                state.wsFailures++;
+            }
+        }
+
+        // SSE fallback
+        try {
+            const sseUrl = api().getUrl('BetterGroup/Events', { ticket });
+            const es = new EventSource(sseUrl);
+            state.sse = es;
+            es.addEventListener('hello', (ev) => {
+                state.transportMode = 'sse';
+                state.reconnectDelayMs = 1000;
+                const data = JSON.parse(ev.data);
+                handleServerMessage(data);
+                if (state.room) sendCommand('join', { code: state.room.joinCode, deviceId: getDeviceId() });
+            });
+            es.addEventListener('message', (ev) => {
+                try { handleServerMessage(JSON.parse(ev.data)); } catch (e) { /* ignore */ }
+            });
+            es.onerror = () => {
+                es.close();
+                state.sse = null;
+                state.transportMode = 'disconnected';
+                scheduleReconnect();
+            };
+        } catch (e) {
+            scheduleReconnect();
+        }
+    }
+
+    function scheduleReconnect() {
+        if (state.reconnectTimer) return;
+        const delay = state.reconnectDelayMs;
+        state.reconnectDelayMs = Math.min(8000, state.reconnectDelayMs * 2);
+        state.reconnectTimer = setTimeout(() => {
+            state.reconnectTimer = null;
+            connectRealtime();
+        }, delay);
+    }
+
+    function handleServerMessage(msg) {
+        if (!msg || !msg.type) return;
+        if (msg.type === 'hello') {
+            state.connectionId = msg.connectionId;
+            if (typeof msg.serverNowMs === 'number') {
+                clockSync.recordSample(nowMonoMs() - 10, msg.serverNowMs, msg.serverNowMs, nowMonoMs());
+            }
+            return;
+        }
+        if (msg.type === 'pong') {
+            clockSync.recordSample(msg.t0, msg.t1, msg.t2, nowMonoMs());
+            return;
+        }
+        if (msg.type === 'state' && msg.room) {
+            onRoomStateUpdate(msg.room);
+            return;
+        }
+        if (msg.type === 'kicked') {
+            toast(t('kickedNotice', { reason: msg.reason || t('roomClosed') }), 'err');
+            leaveLocalRoomState();
+            return;
+        }
+        if (msg.type === 'error') {
+            toast(msg.code === 403 ? t('onlyHostError') : (msg.message || 'Error'), 'err');
+        }
+    }
+
+    function onRoomStateUpdate(room) {
+        const prevRoom = state.room;
+        const itemChanged = !prevRoom || !prevRoom.currentItem || !room.currentItem
+            || prevRoom.currentItem.itemId !== room.currentItem.itemId;
+        state.room = room;
+        viewerCtrl.setRole(isHost());
+
+        if (itemChanged && room.currentItem) {
+            mediaClock.reset(room.currentItem.itemId);
+            state.lastLaunchItemId = null;
+        }
+
+        // Launch player if the watch party started or switched episodes and we aren't already playing that item.
+        if (room.currentItem && room.state !== 'lobby') {
+            const activeItemId = mediaClock.itemId;
+            const v = currentVideo();
+            const needsLaunch = !v || (activeItemId && activeItemId !== room.currentItem.itemId)
+                || (state.lastLaunchItemId !== room.currentItem.itemId && state.lastLaunchEpoch !== room.epoch && !v.currentSrc);
+            if (needsLaunch && state.lastLaunchItemId !== room.currentItem.itemId) {
+                state.lastLaunchItemId = room.currentItem.itemId;
+                state.lastLaunchEpoch = room.epoch;
+                launchPlaybackLocally(room.currentItem.itemId, room.anchorPositionMs || 0);
+            }
+        }
+
+        updateRoleBodyClasses();
+        applySyncTick();
+        renderHeaderBadge();
+        renderVideoOverlays();
+        renderLobbyIfActive(true);
+    }
+
+    async function launchPlaybackLocally(itemId, positionMs) {
+        try {
+            await callApi('BetterGroup/LaunchLocal', {
+                method: 'POST',
+                body: { deviceId: getDeviceId(), itemId, positionMs: Math.max(0, positionMs || 0) },
+            });
+        } catch (e) {
+            // Fallback: navigate to details so user can click Play if session isn't active yet
+            if (!currentVideo()) {
+                location.hash = '#/details?id=' + encodeURIComponent(itemId);
+            }
+        }
+    }
+
+    function leaveLocalRoomState() {
+        if (state.scheduledStartTimer) {
+            clearTimeout(state.scheduledStartTimer);
+            state.scheduledStartTimer = null;
+        }
+        state.room = null;
+        state.lastLaunchItemId = null;
+        viewerCtrl.setRole(false);
+        viewerCtrl.detachedLocal = false;
+        const v = currentVideo();
+        if (v) {
+            withProgrammaticGuard('all', () => { v.playbackRate = 1.0; });
+        }
+        updateRoleBodyClasses();
+        renderHeaderBadge();
+        renderVideoOverlays();
+        renderLobbyIfActive(true);
+    }
+
+    // ------------------------------------------------------------------ fetch hook for exact stream offset calibration
+
+    function installFetchCalibrationHook() {
+        if (window.__bgFetchHooked) return;
+        window.__bgFetchHooked = true;
+        const origFetch = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+            try {
+                const url = typeof input === 'string' ? input : (input && input.url) || '';
+                if (url && /StartTimeTicks=/i.test(url)) {
+                    mediaClock.calibrateFromHlsUrl(url, state.room && state.room.currentItem ? state.room.currentItem.itemId : null);
+                }
+                if (url && /\/Sessions\/Playing(\/Progress)?(\?|$)/i.test(url) && init && typeof init.body === 'string') {
+                    const body = JSON.parse(init.body);
+                    const v = currentVideo();
+                    if (body && typeof body.PositionTicks === 'number') {
+                        mediaClock.calibrateFromTicks(
+                            body.PositionTicks,
+                            v ? v.currentTime : 0,
+                            body.PlayMethod,
+                            body.ItemId
+                        );
+                    }
+                }
+            } catch (e) { /* never interfere with Jellyfin fetch */ }
+            return origFetch(input, init);
+        };
+    }
+
+    // ------------------------------------------------------------------ video element binding & 3-tier sync loop
+
+    let boundVideo = null;
+
+    function currentVideo() {
+        const videos = document.querySelectorAll('video');
+        for (const v of videos) {
+            if (v.isConnected && (v.currentSrc || v.src || v.readyState > 0)) return v;
+        }
+        return videos[0] || null;
+    }
+
+    function bindVideoListeners(v) {
+        if (!v || v === boundVideo) return;
+        boundVideo = v;
+
+        v.addEventListener('pause', () => {
+            if (!state.room || state.room.state === 'lobby' || isProgrammatic('pause')) return;
+            const mediaMs = mediaClock.getMediaTimeMs(v);
+            const res = viewerCtrl.handleUserPause(mediaMs);
+            if (res.detachedLocal) {
+                toast(t('pausedLocally'));
+            }
+        });
+
+        v.addEventListener('play', () => {
+            if (!state.room || state.room.state === 'lobby' || isProgrammatic('play')) return;
+            const mediaMs = mediaClock.getMediaTimeMs(v);
+            const res = viewerCtrl.handleUserPlay(mediaMs);
+            if (res.scope === 'localResync') {
+                applySyncTick();
+            }
+        });
+
+        v.addEventListener('seeking', () => {
+            if (!state.room || state.room.state === 'lobby' || isProgrammatic('seek')) return;
+            const mediaMs = mediaClock.getMediaTimeMs(v);
+            if (!isHost()) {
+                const targetMs = computeTargetPositionMs(state.room, clockSync.serverNow());
+                viewerCtrl.handleUserSeek(mediaMs, targetMs || state.lastValidMediaMs);
+                return;
+            }
+            clearTimeout(state.hostSeekDebounce);
+            state.hostSeekDebounce = setTimeout(() => {
+                if (!state.room || !isHost()) return;
+                const posMs = mediaClock.getMediaTimeMs(v);
+                const seg = findActiveOrLandingSegment(posMs);
+                if (seg) {
+                    sendCommand('skipSegment', { endMs: seg.endMs });
+                } else {
+                    sendCommand('seek', { positionMs: posMs });
+                }
+            }, 300);
+        });
+
+        v.addEventListener('canplay', () => {
+            if (!state.room || state.room.state !== 'preparing') return;
+            maybeReportReady(v);
+        });
+
+        v.addEventListener('ended', () => {
+            if (!state.room || !isHost()) return;
+            if (state.room.queue && state.room.queueIndex + 1 < state.room.queue.length) {
+                sendCommand('nextEpisode');
+            }
+        });
+    }
+
+    function findActiveOrLandingSegment(posMs) {
+        if (!state.room || !state.room.segments) return null;
+        return state.room.segments.find((s) => Math.abs(posMs - s.endMs) <= 1500) || null;
+    }
+
+    function maybeReportReady(v) {
+        if (!state.room || state.room.state !== 'preparing' || viewerCtrl.detachedLocal) return;
+        const sec = v.currentTime || 0;
+        let aheadSec = 0;
+        for (let i = 0; i < v.buffered.length; i++) {
+            if (sec >= v.buffered.start(i) - 0.1 && sec <= v.buffered.end(i)) {
+                aheadSec = v.buffered.end(i) - sec;
+                break;
+            }
+        }
+        if (v.readyState >= 3 || aheadSec >= 1.2) {
+            const self = (state.room.members || []).find((m) => m.connectionId === state.connectionId);
+            if (!self || self.readyEpoch !== state.room.epoch) {
+                sendCommand('ready', { epoch: state.room.epoch, positionMs: mediaClock.getMediaTimeMs(v) });
+            }
+        }
+    }
+
+    function applySyncTick() {
+        const v = currentVideo();
+        if (v) bindVideoListeners(v);
+        if (!state.room || !v || state.room.state === 'lobby') return;
+
+        if (state.room.state === 'preparing') {
+            const targetSec = mediaClock.toVideoTimeSec(state.room.anchorPositionMs || 0);
+            if (!v.paused) withProgrammaticGuard('pause', () => v.pause());
+            if (Math.abs((v.currentTime || 0) - targetSec) > 0.4) {
+                withProgrammaticGuard('seek', () => { v.currentTime = targetSec; });
+            }
+            maybeReportReady(v);
+            return;
+        }
+
+        const mediaMs = mediaClock.getMediaTimeMs(v);
+        state.lastValidMediaMs = mediaMs;
+        const decision = chooseSyncAction({
+            room: state.room,
+            serverNowMs: clockSync.serverNow(),
+            mediaTimeMs: mediaMs,
+            playMethod: mediaClock.playMethod,
+            maxDriftDirectMs: cfg ? cfg.maxDriftDirectMs : 3500,
+            maxDriftTranscodeMs: cfg ? cfg.maxDriftTranscodeMs : 5000,
+            bufferedRanges: v.buffered,
+            toVideoTimeSec: (ms) => mediaClock.toVideoTimeSec(ms),
+            lastHardSeekAtMs: state.lastHardSeekAtMs,
+            localNowMs: nowMonoMs(),
+            detachedLocal: viewerCtrl.detachedLocal,
+            isPaused: v.paused,
+        });
+
+        state.lastDriftMs = Math.round(decision.driftMs || 0);
+
+        if (decision.action === 'pause') {
+            if (state.scheduledStartTimer) { clearTimeout(state.scheduledStartTimer); state.scheduledStartTimer = null; }
+            withProgrammaticGuard('all', () => {
+                v.playbackRate = 1.0;
+                if (!v.paused) v.pause();
+            });
+            return;
+        }
+
+        if (decision.action === 'scheduleStart') {
+            withProgrammaticGuard('all', () => {
+                v.playbackRate = 1.0;
+                if (!v.paused) v.pause();
+                if (Math.abs((v.currentTime || 0) - decision.targetVideoSec) > 0.35) {
+                    v.currentTime = decision.targetVideoSec;
+                }
+            });
+            if (!state.scheduledStartTimer) {
+                state.scheduledStartTimer = setTimeout(() => {
+                    state.scheduledStartTimer = null;
+                    withProgrammaticGuard('play', () => {
+                        v.playbackRate = 1.0;
+                        v.play().catch(() => {});
+                    });
+                }, Math.max(0, decision.waitMs));
+            }
+            return;
+        }
+
+        if (decision.action === 'slew' || decision.action === 'playAndSlew') {
+            withProgrammaticGuard('play', () => {
+                v.preservesPitch = true;
+                v.mozPreservesPitch = true;
+                v.webkitPreservesPitch = true;
+                if (v.playbackRate !== decision.rate) v.playbackRate = decision.rate;
+                if (decision.action === 'playAndSlew' && v.paused) v.play().catch(() => {});
+            });
+            return;
+        }
+
+        if (decision.action === 'fastSeek') {
+            withProgrammaticGuard('all', () => {
+                v.playbackRate = 1.0;
+                v.currentTime = decision.targetVideoSec;
+                if (state.room.state === 'playing' && v.paused) v.play().catch(() => {});
+            });
+            return;
+        }
+
+        if (decision.action === 'hardSeek' && state.room.currentItem) {
+            state.lastHardSeekAtMs = nowMonoMs();
+            withProgrammaticGuard('seek', () => {
+                v.playbackRate = 1.0;
+                if (mediaClock.playMethod === 'DirectPlay') {
+                    v.currentTime = decision.targetVideoSec;
+                } else {
+                    launchPlaybackLocally(state.room.currentItem.itemId, decision.targetMs);
+                }
+            });
+        }
+    }
+
+    function sendTelemetryTick() {
+        if (!state.room || state.transportMode === 'disconnected') return;
+        const v = currentVideo();
+        const mediaMs = v ? mediaClock.getMediaTimeMs(v) : 0;
+        const buffering = !!(v && state.room.state === 'playing' && !viewerCtrl.detachedLocal && !v.paused && v.readyState < 3);
+        sendCommand('telemetry', {
+            positionMs: mediaMs,
+            driftMs: state.lastDriftMs,
+            rttMs: clockSync.bestRttMs,
+            playMethod: mediaClock.playMethod,
+            buffering,
+        });
+    }
+
+    // ------------------------------------------------------------------ 3-layer viewer seek/drag lock
+
+    function updateRoleBodyClasses() {
+        const activePlayback = !!(state.room && state.room.state !== 'lobby' && currentVideo());
+        const lockViewer = activePlayback && !isHost();
+        document.documentElement.classList.toggle('bg-viewer-locked', lockViewer);
+        document.documentElement.classList.toggle('bg-replace-syncplay', !!(cfg && cfg.replaceSyncPlay));
+
+        if (lockViewer) {
+            document.querySelectorAll('.osdPositionSlider, .btnRewind, .btnFastForward, .btnPreviousTrack, .btnNextTrack, .skip-button, [data-action="skip"]')
+                .forEach((el) => {
+                    el.setAttribute('tabindex', '-1');
+                    el.setAttribute('aria-disabled', 'true');
+                });
+        }
+    }
+
+    function installViewerInputGuards() {
+        window.addEventListener('keydown', (e) => {
+            if (!state.room || state.room.state === 'lobby' || isHost() || !currentVideo()) return;
+            if (isBlockedViewerSeekKey(e)) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                toast(t('viewerLockHint'));
+            }
+        }, true);
+
+        const blockSlider = (e) => {
+            if (!state.room || state.room.state === 'lobby' || isHost() || !currentVideo()) return;
+            const target = e.target && e.target.closest
+                ? e.target.closest('.osdPositionSlider, .osdPositionSliderContainer, .btnRewind, .btnFastForward, .btnPreviousTrack, .btnNextTrack, .skip-button, [data-action="skip"]')
+                : null;
+            if (target) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                toast(t('viewerLockHint'));
+            }
+        };
+        window.addEventListener('pointerdown', blockSlider, true);
+        window.addEventListener('mousedown', blockSlider, true);
+        window.addEventListener('touchstart', blockSlider, { capture: true, passive: false });
+        window.addEventListener('click', blockSlider, true);
+    }
+
+    // ------------------------------------------------------------------ header, details & OSD HUD
+
+    function renderHeaderBadge() {
+        if (!cfg || !cfg.nav) return;
+
+        // Modern MUI header
+        const muiSearch = document.querySelector('.MuiToolbar-root a[href^="#/search"]');
+        if (muiSearch && !muiSearch.parentElement.querySelector('.bg-headerButton')) {
+            const btn = muiSearch.cloneNode(true);
+            btn.classList.add('bg-headerButton');
+            btn.classList.remove('Mui-disabled');
+            btn.removeAttribute('aria-disabled');
+            btn.setAttribute('href', '#/' + ROUTE);
+            btn.setAttribute('aria-label', t('watchParty'));
+            btn.setAttribute('title', t('watchParty'));
+            const svg = btn.querySelector('svg');
+            if (svg) {
+                svg.setAttribute('viewBox', '0 0 24 24');
+                svg.innerHTML = '<path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"></path>';
+            }
+            btn.append(h('span', { class: 'bg-header-dot' }));
+            muiSearch.before(btn);
+        }
+
+        // Legacy header
+        const headerRight = document.querySelector('.skinHeader .headerRight');
+        if (headerRight && !headerRight.querySelector('.bg-headerButton')) {
+            const btn = h('button', {
+                type: 'button',
+                class: 'headerButton headerButtonRight paper-icon-button-light bg-headerButton',
+                title: t('watchParty'),
+                'aria-label': t('watchParty'),
+                onclick: () => {
+                    if (currentVideo() && state.room) {
+                        state.hudOpen = !state.hudOpen;
+                        renderVideoOverlays();
+                    } else {
+                        location.hash = '#/' + ROUTE;
+                    }
+                },
+            }, icon('groups'), h('span', { class: 'bg-header-dot' }));
+            const searchBtn = headerRight.querySelector('.headerSearchButton');
+            if (searchBtn) searchBtn.before(btn);
+            else headerRight.prepend(btn);
+        }
+
+        document.querySelectorAll('.bg-headerButton').forEach((b) => {
+            b.classList.toggle('bg-in-room', !!state.room);
+        });
+        document.querySelectorAll('a[href^="#/bettergroup"][target]').forEach((a) => {
+            a.removeAttribute('target');
+            a.removeAttribute('rel');
+        });
+    }
+
+    function ensureDetailPageButtons() {
+        const r = route();
+        if (r.path !== 'details') return;
+        const itemId = r.params.get('id');
+        if (!itemId) return;
+        const page = activePage();
+        if (!page) return;
+        const container = page.querySelector('.mainDetailButtons, .detailButtons');
+        if (!container || container.querySelector('.bg-detail-btn')) return;
+
+        const createBtn = h('button', {
+            type: 'button',
+            class: 'emby-button raised button-flat detailButton bg-detail-btn',
+            onclick: () => createPartyForItem(itemId),
+        }, icon('groups'), h('span', null, t('watchTogether')));
+        container.append(createBtn);
+
+        if (state.room && isHost()) {
+            const queueBtn = h('button', {
+                type: 'button',
+                class: 'emby-button raised button-flat detailButton bg-detail-queue-btn',
+                onclick: async () => {
+                    await sendCommand('queueAdd', { itemId });
+                    toast(t('queuedNotice'));
+                },
+            }, icon('playlist_add'), h('span', null, t('queueInGroup')));
+            container.append(queueBtn);
+        }
+    }
+
+    async function createPartyForItem(itemId) {
+        unlockMediaAudio();
+        try {
+            const room = await callApi('BetterGroup/Rooms', {
+                method: 'POST',
+                body: { itemId, isPublic: true },
+            });
+            state.room = room;
+            await connectRealtime();
+            await sendCommand('join', { code: room.joinCode, deviceId: getDeviceId() });
+            try { await navigator.clipboard.writeText(inviteUrlFor(room.joinCode)); toast(t('inviteCopied')); } catch (e) { /* ignore */ }
+            location.hash = '#/' + ROUTE;
+        } catch (e) {
+            toast(e.message, 'err');
+        }
+    }
+
+    function renderVideoOverlays() {
+        const v = currentVideo();
+        const osdHost = document.fullscreenElement || document.body;
+
+        // Clean up floating elements when no video is playing
+        if (!v || !state.room || state.room.state === 'lobby') {
+            document.querySelectorAll('.bg-hud-panel, .bg-float-btn').forEach((n) => n.remove());
+            document.querySelectorAll('.bg-osdButton').forEach((n) => n.remove());
+            return;
+        }
+
+        // Inject OSD button
+        const osdButtons = document.querySelector('.videoOsdBottom .buttons, .videoOsdBottom-buttons');
+        if (osdButtons && !osdButtons.querySelector('.bg-osdButton')) {
+            const osdBtn = h('button', {
+                type: 'button',
+                class: 'paper-icon-button-light autoSize bg-osdButton',
+                title: t('watchParty'),
+                onclick: () => { state.hudOpen = !state.hudOpen; renderVideoOverlays(); },
+            }, icon('groups'), h('span', { class: 'bg-osd-pill' }));
+            osdButtons.append(osdBtn);
+        }
+
+        const pill = document.querySelector('.bg-osdButton .bg-osd-pill');
+        if (pill) {
+            if (viewerCtrl.detachedLocal) {
+                pill.className = 'bg-osd-pill local';
+                pill.textContent = t('pausedLocally');
+            } else if (state.room.state === 'playing') {
+                const abs = Math.abs(state.lastDriftMs);
+                pill.className = 'bg-osd-pill' + (abs > 250 ? ' warn' : '');
+                pill.textContent = (state.lastDriftMs >= 0 ? '+' : '') + state.lastDriftMs + ' ms';
+            } else {
+                pill.className = 'bg-osd-pill warn';
+                pill.textContent = state.room.state;
+            }
+        }
+
+        // Host Skip Intro / Recap / Outro floating button
+        const existingSkip = osdHost.querySelector('.bg-float-skip');
+        const mediaMs = mediaClock.getMediaTimeMs(v);
+        const seg = isHost() && state.room.segments
+            ? state.room.segments.find((s) => mediaMs >= s.startMs && mediaMs < s.endMs - 1000)
+            : null;
+        if (seg && !state.hudOpen) {
+            const label = seg.type === 'Recap' ? t('skipRecapGroup')
+                : seg.type === 'Outro' ? t('skipOutroGroup')
+                    : t('skipIntroGroup');
+            if (!existingSkip) {
+                osdHost.append(h('button', {
+                    type: 'button',
+                    class: 'bg-float-btn bg-float-skip',
+                    onclick: () => {
+                        if (seg.type === 'Outro' && state.room.queueIndex + 1 < state.room.queue.length) {
+                            sendCommand('nextEpisode');
+                        } else {
+                            sendCommand('skipSegment', { endMs: seg.endMs });
+                        }
+                    },
+                }, icon('skip_next'), h('span', null, label)));
+            }
+        } else if (existingSkip) {
+            existingSkip.remove();
+        }
+
+        // Viewer "Resume & Sync to Live" pill when locally paused
+        const existingLocal = osdHost.querySelector('.bg-float-btn.local');
+        if (!isHost() && viewerCtrl.detachedLocal) {
+            if (!existingLocal) {
+                osdHost.append(h('button', {
+                    type: 'button',
+                    class: 'bg-float-btn local',
+                    onclick: () => {
+                        viewerCtrl.handleUserPlay(mediaClock.getMediaTimeMs(v));
+                        applySyncTick();
+                    },
+                }, icon('play_arrow'), h('span', null, t('resumeLive'))));
+            }
+        } else if (existingLocal) {
+            existingLocal.remove();
+        }
+
+        // Expandable HUD popover
+        const existingHud = osdHost.querySelector('.bg-hud-panel');
+        if (!state.hudOpen) {
+            if (existingHud) existingHud.remove();
+            return;
+        }
+        const hostControls = isHost()
+            ? [
+                h('button', { type: 'button', class: 'emby-button raised', onclick: () => sendCommand('prevEpisode') }, icon('skip_previous'), h('span', null, t('prevEp'))),
+                h('button', {
+                    type: 'button', class: 'emby-button raised button-submit',
+                    onclick: () => sendCommand(state.room.state === 'playing' ? 'pause' : 'play', { positionMs: mediaClock.getMediaTimeMs(v) }),
+                }, icon(state.room.state === 'playing' ? 'pause' : 'play_arrow'), h('span', null, state.room.state === 'playing' ? 'Pause' : 'Play')),
+                h('button', { type: 'button', class: 'emby-button raised', onclick: () => sendCommand('nextEpisode') }, icon('skip_next'), h('span', null, t('nextEp'))),
+            ]
+            : [
+                h('button', {
+                    type: 'button', class: 'emby-button raised button-submit',
+                    onclick: () => {
+                        if (viewerCtrl.detachedLocal) {
+                            viewerCtrl.handleUserPlay(mediaClock.getMediaTimeMs(v));
+                        } else {
+                            withProgrammaticGuard('pause', () => v.pause());
+                            viewerCtrl.handleUserPause(mediaClock.getMediaTimeMs(v));
+                        }
+                        applySyncTick();
+                    },
+                }, icon(viewerCtrl.detachedLocal ? 'play_arrow' : 'pause'), h('span', null, viewerCtrl.detachedLocal ? t('resumeLive') : t('pauseForMe'))),
+                h('button', {
+                    type: 'button', class: 'emby-button raised',
+                    onclick: () => {
+                        state.lastHardSeekAtMs = 0;
+                        applySyncTick();
+                    },
+                }, icon('sync'), h('span', null, t('resyncNow'))),
+            ];
+
+        const panel = h('div', { class: 'bg-hud-panel' },
+            h('div', { class: 'bg-hud-head' },
+                h('div', { class: 'bg-hud-title' }, icon('groups'), h('span', null, t('watchParty')), h('span', { class: 'bg-hud-code' }, state.room.joinCode)),
+                h('button', { type: 'button', class: 'paper-icon-button-light', onclick: () => { state.hudOpen = false; renderVideoOverlays(); } }, icon('close'))),
+            h('div', { style: 'opacity:.8;font-size:.86em;' },
+                `${state.room.currentItem.title} · ${fmtMs(mediaClock.getMediaTimeMs(v))} · ${mediaClock.playMethod}`),
+            h('div', { class: 'bg-hud-actions' },
+                ...hostControls,
+                h('button', {
+                    type: 'button', class: 'emby-button raised',
+                    onclick: async () => {
+                        try { await navigator.clipboard.writeText(inviteUrlFor(state.room.joinCode)); toast(t('inviteCopied')); } catch (e) { /* ignore */ }
+                    },
+                }, icon('share'), h('span', null, t('copyInvite'))),
+                h('button', {
+                    type: 'button', class: 'emby-button raised',
+                    onclick: async () => {
+                        await sendCommand('leave');
+                        leaveLocalRoomState();
+                    },
+                }, icon('logout'), h('span', null, t('leaveParty')))),
+            h('div', { class: 'bg-hud-peers' },
+                ...(state.room.members || []).map((m) => h('div', { class: 'bg-hud-peer' },
+                    h('span', null, (m.isHost ? '👑 ' : '') + m.username + (m.playMethod !== 'DirectPlay' ? ' · ' + m.playMethod : '')),
+                    h('span', { class: 'bg-badge ' + (m.phase === 'detachedLocal' ? 'warn' : 'ok') },
+                        m.phase === 'detachedLocal' ? t('pausedLocally') : `${Math.round(m.driftMs || 0)}ms · ${m.rttMs || 0}ms`)))));
+
+        if (existingHud) existingHud.replaceWith(panel);
+        else osdHost.append(panel);
+    }
+
+    // ------------------------------------------------------------------ lobby page (#/bettergroup)
+
+    async function refreshLobbyData() {
+        try {
+            const [roomsRes, devRes] = await Promise.all([
+                callApi('BetterGroup/Rooms'),
+                cfg && cfg.nativeBridge ? callApi('BetterGroup/Devices', { query: { excludeDeviceId: getDeviceId() } }) : Promise.resolve({ devices: [] }),
+            ]);
+            state.publicRooms = (roomsRes && roomsRes.rooms) || [];
+            state.devices = (devRes && devRes.devices) || [];
+
+            if (!state.room && !state.lobbyPicks.length) {
+                const client = api();
+                const resume = await client.getJSON(client.getUrl('Users/' + client.getCurrentUserId() + '/Items/Resume', { Limit: 8, MediaTypes: 'Video', Fields: 'PrimaryImageAspectRatio' }));
+                const latest = await client.getJSON(client.getUrl('Users/' + client.getCurrentUserId() + '/Items/Latest', { Limit: 8, IncludeItemTypes: 'Movie,Episode' }));
+                const seen = new Set();
+                state.lobbyPicks = [...((resume && resume.Items) || []), ...(Array.isArray(latest) ? latest : [])]
+                    .filter((i) => {
+                        if (!i || !i.Id || seen.has(i.Id)) return false;
+                        seen.add(i.Id);
+                        return true;
+                    })
+                    .slice(0, 10);
+            }
+            renderLobbyIfActive(true);
+        } catch (e) { /* ignore */ }
+    }
+
+    function renderLobbyIfActive(force) {
+        const r = route();
+        if (r.path !== ROUTE) return;
+        const page = activePage();
+        if (!page) return;
+
+        // Take over jellyfin-web's unknown-route page cleanly
+        [...page.children].forEach((c) => {
+            if (!c.classList.contains('bg-page')) {
+                c.classList.add('hide');
+            }
+        });
+
+        let root = page.querySelector('.bg-page');
+        if (!root) {
+            root = h('div', { class: 'bg-page' });
+            page.append(root);
+            refreshLobbyData();
+        }
+
+        const sig = JSON.stringify({
+            room: state.room,
+            transport: state.transportMode,
+            devices: state.devices,
+            rooms: state.publicRooms.length,
+            picks: state.lobbyPicks.length,
+        });
+        if (!force && sig === state.lastUiSig) return;
+        state.lastUiSig = sig;
+
+        const titleEl = document.querySelector('.skinHeader .pageTitle');
+        if (titleEl) titleEl.textContent = t('watchParty');
+        document.title = t('watchParty');
+
+        if (!state.room) {
+            const codeInput = h('input', {
+                is: 'emby-input',
+                type: 'text',
+                class: 'emby-input',
+                placeholder: t('joinCodePlaceholder'),
+                maxlength: 12,
+                style: 'padding:.65em .9em;border-radius:.35em;background:rgba(128,128,128,.16);color:inherit;border:1px solid rgba(128,128,128,.3);',
+            });
+            const joinByCode = async () => {
+                const code = codeInput.value.trim().toUpperCase();
+                if (!code) return;
+                unlockMediaAudio();
+                await connectRealtime();
+                await sendCommand('join', { code, deviceId: getDeviceId() });
+            };
+
+            root.replaceChildren(
+                h('div', { class: 'bg-card', style: 'margin-bottom:1.25em;' },
+                    h('h2', { style: 'margin-top:0;' }, t('watchParty')),
+                    h('div', { class: 'bg-join-bar' },
+                        codeInput,
+                        h('button', { type: 'button', class: 'emby-button raised button-submit', onclick: joinByCode }, icon('login'), h('span', null, t('joinParty'))))),
+                h('div', { class: 'bg-card', style: 'margin-bottom:1.25em;' },
+                    h('h3', null, t('publicRooms')),
+                    state.publicRooms.length
+                        ? h('div', null, ...state.publicRooms.map((rm) => h('div', { class: 'bg-row' },
+                            h('div', null,
+                                h('strong', null, rm.currentItem ? rm.currentItem.title : rm.name),
+                                h('div', { style: 'opacity:.75;font-size:.85em;' }, `${rm.joinCode} · ${rm.hostUsername} · ${rm.memberCount} watching`)),
+                            h('button', {
+                                type: 'button', class: 'emby-button raised button-submit',
+                                onclick: async () => {
+                                    unlockMediaAudio();
+                                    await connectRealtime();
+                                    await sendCommand('join', { code: rm.joinCode, deviceId: getDeviceId() });
+                                },
+                            }, h('span', null, t('joinAction'))))))
+                        : h('div', { style: 'opacity:.7;' }, t('noPublicRooms'))),
+                h('div', { class: 'bg-card' },
+                    h('h3', null, t('continueWatching')),
+                    state.lobbyPicks.length
+                        ? h('div', { class: 'bg-media-grid' }, ...state.lobbyPicks.map((item) => h('button', {
+                            type: 'button', class: 'bg-pick-card',
+                            onclick: () => createPartyForItem(item.Id),
+                        },
+                        h('div', {
+                            class: 'bg-pick-img',
+                            style: 'background-image:url("' + itemImageUrl(item.SeriesId || item.Id, 'Primary') + '")',
+                        }),
+                        h('div', { class: 'bg-pick-title' }, item.SeriesName ? `${item.SeriesName} · ${item.Name}` : item.Name))))
+                        : h('div', { style: 'opacity:.7;' }, t('pickMediaEmpty'))));
+            return;
+        }
+
+        // Active Room Lobby
+        const rm = state.room;
+        const item = rm.currentItem;
+        const backdropStyle = item ? `background-image:url("${itemImageUrl(item.itemId, 'Backdrop', item.backdropTag)}")` : '';
+        const posterStyle = item ? `background-image:url("${itemImageUrl(item.itemId, 'Primary', item.primaryImageTag)}")` : '';
+        const subtitle = item && item.seriesName
+            ? `${item.seriesName} · S${String(item.seasonNumber || 1).padStart(2, '0')}E${String(item.episodeNumber || 1).padStart(2, '0')}`
+            : (rm.name || '');
+
+        const self = (rm.members || []).find((m) => m.connectionId === state.connectionId);
+        const deviceSelect = cfg && cfg.nativeBridge
+            ? h('select', {
+                class: 'emby-select',
+                style: 'padding:.45em .7em;border-radius:.3em;background:rgba(128,128,128,.2);color:inherit;border:1px solid rgba(128,128,128,.3);',
+                onchange: (e) => sendCommand('bridgeDevice', { sessionId: e.target.value || null }),
+            },
+            h('option', { value: '' }, t('noBridge')),
+            ...state.devices.map((d) => h('option', {
+                value: d.sessionId,
+                selected: self && self.bridgedSessionId === d.sessionId ? 'selected' : null,
+            }, `${d.deviceName} (${d.clientName})`)))
+            : null;
+
+        const primaryCta = isHost()
+            ? h('button', {
+                type: 'button',
+                class: 'emby-button raised button-submit',
+                disabled: !item,
+                onclick: async () => {
+                    unlockMediaAudio();
+                    await sendCommand('start', { positionMs: rm.anchorPositionMs || 0 });
+                },
+            }, icon('play_arrow'), h('span', null, t('startParty')))
+            : h('button', {
+                type: 'button',
+                class: 'emby-button raised button-submit',
+                disabled: !item,
+                onclick: async () => {
+                    unlockMediaAudio();
+                    if (rm.state === 'preparing') {
+                        await sendCommand('ready', { epoch: rm.epoch, positionMs: rm.anchorPositionMs || 0 });
+                    } else if (item) {
+                        await launchPlaybackLocally(item.itemId, computeTargetPositionMs(rm, clockSync.serverNow()));
+                    }
+                },
+            }, icon('check_circle'), h('span', null, t('readyAndJoin')));
+
+        root.replaceChildren(
+            h('div', { class: 'bg-hero', style: backdropStyle },
+                h('div', { class: 'bg-hero-inner' },
+                    h('div', { class: 'bg-hero-poster', style: posterStyle }),
+                    h('div', { class: 'bg-hero-meta' },
+                        h('div', { style: 'display:flex;gap:.5em;align-items:center;margin-bottom:.4em;flex-wrap:wrap;' },
+                            h('span', { class: 'bg-hud-code' }, rm.joinCode),
+                            h('span', { class: 'bg-badge' }, rm.state.toUpperCase()),
+                            h('span', { class: 'bg-badge ok' }, state.transportMode === 'sse' ? t('statusSse') : (state.transportMode === 'ws' ? t('statusWs') : t('statusConnecting')))),
+                        h('h2', null, item ? item.title : rm.name),
+                        h('div', { class: 'bg-sub' }, subtitle),
+                        h('div', { class: 'bg-btn-row' },
+                            primaryCta,
+                            h('button', {
+                                type: 'button', class: 'emby-button raised',
+                                onclick: async () => {
+                                    try { await navigator.clipboard.writeText(inviteUrlFor(rm.joinCode)); toast(t('inviteCopied')); } catch (e) { /* ignore */ }
+                                },
+                            }, icon('share'), h('span', null, t('copyInvite'))),
+                            h('button', {
+                                type: 'button', class: 'emby-button raised',
+                                onclick: async () => {
+                                    await sendCommand('leave');
+                                    leaveLocalRoomState();
+                                },
+                            }, icon('logout'), h('span', null, t('leaveParty'))),
+                            isHost() ? h('button', {
+                                type: 'button', class: 'emby-button raised',
+                                onclick: async () => {
+                                    await callApi('BetterGroup/Rooms/' + encodeURIComponent(rm.joinCode), { method: 'DELETE' });
+                                    leaveLocalRoomState();
+                                },
+                            }, icon('stop'), h('span', null, t('closeParty'))) : null)))),
+            h('div', { class: 'bg-grid' },
+                h('div', { class: 'bg-card' },
+                    h('h3', null, t('participants', { n: (rm.members || []).length })),
+                    deviceSelect ? h('div', { class: 'bg-row', style: 'margin-bottom:.8em;' },
+                        h('span', null, t('tvBridge')), deviceSelect) : null,
+                    ...(rm.members || []).map((m) => h('div', { class: 'bg-row' },
+                        h('div', null,
+                            h('strong', null, m.username),
+                            ' ',
+                            h('span', { class: 'bg-badge ' + (m.isHost ? 'host' : '') }, m.isHost ? t('host') : t('viewer')),
+                            m.bridgedDeviceName ? h('span', { class: 'bg-badge', style: 'margin-left:.35em;' }, '📺 ' + m.bridgedDeviceName) : null,
+                            h('div', { style: 'opacity:.72;font-size:.82em;margin-top:.2em;' },
+                                `${m.phase} · ${m.playMethod} · ${m.rttMs || 0} ms`)),
+                        isHost() && !m.isHost ? h('div', { style: 'display:flex;gap:.35em;' },
+                            h('button', { type: 'button', class: 'emby-button raised', onclick: () => sendCommand('transferHost', { targetUserId: m.userId }) }, t('makeHost')),
+                            h('button', { type: 'button', class: 'emby-button raised', onclick: () => sendCommand('kick', { connectionId: m.connectionId }) }, t('kick'))) : null))),
+                h('div', { class: 'bg-card' },
+                    h('h3', null, t('upNext', { n: (rm.queue || []).length })),
+                    (rm.queue && rm.queue.length)
+                        ? h('div', null, ...rm.queue.map((q, idx) => h('div', { class: 'bg-row', style: idx === rm.queueIndex ? 'border:1px solid #00a4dc;' : '' },
+                            h('div', { style: 'min-width:0;' },
+                                h('div', { style: 'font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' },
+                                    (q.seasonNumber != null ? `S${String(q.seasonNumber).padStart(2, '0')}E${String(q.episodeNumber || 1).padStart(2, '0')} · ` : '') + q.title)),
+                            isHost() && idx !== rm.queueIndex ? h('div', { style: 'display:flex;gap:.35em;flex:0 0 auto;' },
+                                h('button', { type: 'button', class: 'emby-button raised', onclick: () => sendCommand('setItem', { itemId: q.itemId, positionMs: 0 }) }, t('playNow')),
+                                h('button', { type: 'button', class: 'emby-button raised', onclick: () => sendCommand('queueRemove', { index: idx }) }, t('remove'))) : null)))
+                        : h('div', { style: 'opacity:.7;' }, t('noQueue')))));
+    }
+
+    // ------------------------------------------------------------------ boot & routing
+
+    function interceptNavLinks() {
+        document.addEventListener('click', (e) => {
+            const a = e.target.closest && e.target.closest('a[href]');
+            if (!a) return;
+            const href = a.getAttribute('href') || '';
+            if (!/^#\/bettergroup(\?|$)/i.test(href)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (location.hash !== href) location.hash = href;
+        }, true);
+    }
+
+    async function handlePendingInvite() {
+        const r = route();
+        let code = r.path === ROUTE ? r.params.get('join') : null;
+        if (!code) {
+            try { code = sessionStorage.getItem(JOIN_STORAGE_KEY); } catch (e) { /* ignore */ }
+        }
+        if (!code) return;
+        try { sessionStorage.removeItem(JOIN_STORAGE_KEY); } catch (e) { /* ignore */ }
+        code = code.trim().toUpperCase();
+        if (!code) return;
+
+        await connectRealtime();
+        await sendCommand('join', { code, deviceId: getDeviceId() });
+        if (route().path !== ROUTE) location.hash = '#/' + ROUTE;
+    }
+
+    function uiTick() {
+        renderHeaderBadge();
+        ensureDetailPageButtons();
+        updateRoleBodyClasses();
+        renderVideoOverlays();
+        renderLobbyIfActive(false);
+    }
+
+    async function boot() {
+        const client = api();
+        if (!client || !client.accessToken || !client.accessToken() || !client.getCurrentUserId()) {
+            return setTimeout(boot, 700);
+        }
+
+        try {
+            cfg = await callApi('BetterGroup/Config');
+        } catch (e) {
+            return setTimeout(boot, 8000);
+        }
+
+        console.info('[BetterGroup] ' + window.__betterGroup.version + ' active', cfg);
+        document.head.append(h('style', { id: 'better-group-css' }, CSS));
+
+        installFetchCalibrationHook();
+        installViewerInputGuards();
+        interceptNavLinks();
+
+        setInterval(applySyncTick, SYNC_TICK_MS);
+        setInterval(sendTelemetryTick, TELEMETRY_TICK_MS);
+        setInterval(uiTick, UI_TICK_MS);
+        setInterval(() => {
+            if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+                state.ws.send(JSON.stringify({ type: 'ping', t0: nowMonoMs() }));
+            }
+        }, 15000);
+
+        window.addEventListener('hashchange', () => setTimeout(uiTick, 60));
+        document.addEventListener('viewshow', () => setTimeout(uiTick, 60));
+
+        uiTick();
+        handlePendingInvite();
+    }
+
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+    else boot();
+})(typeof globalThis !== 'undefined' ? globalThis : window);

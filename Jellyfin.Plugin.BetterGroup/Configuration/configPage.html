@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Better Group</title>
+</head>
+<body>
+<div id="BetterGroupConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
+    <div data-role="content">
+        <div class="content-primary">
+            <form id="BetterGroupConfigForm">
+                <div class="verticalSection">
+                    <h2 class="sectionTitle">Better Group</h2>
+                    <p class="fieldDescription" data-i18n="intro">Flawless synchronized Watch Party &amp; Group Player for Jellyfin. Replaces built-in SyncPlay with pitch-preserved rate slewing (no transcode restart loops), NTP clock calibration, shareable invite lobbies, and strict host-only playback control.</p>
+                </div>
+
+                <h3 class="sectionTitle" data-i18n="integration">Web Client &amp; SyncPlay Replacement</h3>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input is="emby-checkbox" type="checkbox" id="InjectClientScript" />
+                        <span data-i18n="inject">Inject Better Group into jellyfin-web automatically</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription" data-i18n="injectHelp">Loads /BetterGroup/client.js automatically. Restart or hard-refresh clients after changing.</div>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input is="emby-checkbox" type="checkbox" id="ReplaceDefaultSyncPlay" />
+                        <span data-i18n="replaceSyncPlay">Replace Jellyfin's built-in SyncPlay</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription" data-i18n="replaceSyncPlayHelp">Strips "syncPlay/plugin" from /web/config.json in memory and replaces the header and player SyncPlay buttons with Better Group. Uncheck and hard-refresh to restore native SyncPlay anytime.</div>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input is="emby-checkbox" type="checkbox" id="EnableNavigationEntry" />
+                        <span data-i18n="navEntry">Show Watch Party link in navigation menu and header</span>
+                    </label>
+                </div>
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="PublicBaseUrl" data-i18n="publicUrl">Public Jellyfin Base URL (optional)</label>
+                    <input is="emby-input" type="url" id="PublicBaseUrl" placeholder="https://jellyfin.example.com" />
+                    <div class="fieldDescription" data-i18n="publicUrlHelp">Used when building shareable /BetterGroup/Join/{code} invite links behind a reverse proxy. Leave empty to use the browser's current origin.</div>
+                </div>
+
+                <h3 class="sectionTitle" data-i18n="syncEngine">Sync Engine Tuning</h3>
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="MaxBarrierWaitSeconds" data-i18n="barrierWait">Preparing barrier timeout (seconds)</label>
+                    <input is="emby-input" type="number" id="MaxBarrierWaitSeconds" min="2" max="30" step="1" />
+                    <div class="fieldDescription" data-i18n="barrierWaitHelp">Max time to wait for peers to buffer before starting playback together.</div>
+                </div>
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="ViewerStallGraceSeconds" data-i18n="stallGrace">Viewer buffering grace period (seconds)</label>
+                    <input is="emby-input" type="number" id="ViewerStallGraceSeconds" min="0" max="20" step="1" />
+                    <div class="fieldDescription" data-i18n="stallGraceHelp">Max time the room politely pauses if a viewer stalls mid-stream before automatically resuming for others. Set 0 to never pause for viewer stalls.</div>
+                </div>
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="ViewerStallCooldownSeconds" data-i18n="stallCooldown">Per-viewer stall pause cooldown (seconds)</label>
+                    <input is="emby-input" type="number" id="ViewerStallCooldownSeconds" min="15" max="600" step="5" />
+                </div>
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="MaxDriftDirectPlayMs" data-i18n="maxDriftDirect">Max slew drift — Direct Play (ms)</label>
+                    <input is="emby-input" type="number" id="MaxDriftDirectPlayMs" min="500" max="10000" step="250" />
+                </div>
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="MaxDriftTranscodeMs" data-i18n="maxDriftTranscode">Max slew drift — Transcode / HLS (ms)</label>
+                    <input is="emby-input" type="number" id="MaxDriftTranscodeMs" min="1000" max="15000" step="250" />
+                </div>
+
+                <h3 class="sectionTitle" data-i18n="hostBridge">Host Resilience &amp; TV Bridge</h3>
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="HostDisconnectGraceSeconds" data-i18n="hostGrace">Host disconnect grace window (seconds)</label>
+                    <input is="emby-input" type="number" id="HostDisconnectGraceSeconds" min="10" max="600" step="5" />
+                </div>
+                <div class="checkboxContainer">
+                    <label class="emby-checkbox-label">
+                        <input is="emby-checkbox" type="checkbox" id="AutoPromoteHostOnTimeout" />
+                        <span data-i18n="autoPromote">Promote next connected viewer if Host stays disconnected past grace</span>
+                    </label>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input is="emby-checkbox" type="checkbox" id="EnableNativeSessionBridge" />
+                        <span data-i18n="nativeBridge">Enable TV / native app session bridge (ISessionManager)</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription" data-i18n="nativeBridgeHelp">Allows participants to mirror room playback to their Android TV, Apple TV, Swiftfin, or Kodi session.</div>
+                </div>
+
+                <div style="margin: 1.5em 0 2em;">
+                    <button is="emby-button" type="submit" class="raised button-submit block emby-button"><span data-i18n="save">Save</span></button>
+                </div>
+            </form>
+
+            <div class="verticalSection" style="margin-top: 2em;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:1em;margin-bottom:.75em;">
+                    <h3 class="sectionTitle" style="margin:0;" data-i18n="activeRooms">Active Watch Parties</h3>
+                    <button is="emby-button" type="button" id="RefreshRoomsBtn" class="raised emby-button"><span data-i18n="refresh">Refresh</span></button>
+                </div>
+                <div id="ActiveRoomsBox" class="fieldDescription">Loading…</div>
+            </div>
+        </div>
+    </div>
+
+    <script type="text/javascript">
+        (function () {
+            var pluginId = 'b84e7c31-92a4-4f6b-8d19-5c3e90a14f72';
+            var page = document.querySelector('#BetterGroupConfigPage');
+            var textFields = ['PublicBaseUrl'];
+            var numFields = [
+                'MaxBarrierWaitSeconds', 'ViewerStallGraceSeconds', 'ViewerStallCooldownSeconds',
+                'HostDisconnectGraceSeconds', 'MaxDriftDirectPlayMs', 'MaxDriftTranscodeMs'
+            ];
+            var boolFields = [
+                'InjectClientScript', 'EnableNavigationEntry', 'ReplaceDefaultSyncPlay',
+                'AutoPromoteHostOnTimeout', 'EnableNativeSessionBridge'
+            ];
+
+            var I18N = {
+                fr: {
+                    intro: 'Lecteur de groupe et Watch Party parfaitement synchronisé pour Jellyfin. Remplace SyncPlay natif avec correction élastique de vitesse sans relancer FFmpeg, calibration NTP, salons par lien de partage et contrôle strict par l\'hôte.',
+                    integration: 'Client web et remplacement de SyncPlay',
+                    inject: 'Injecter Better Group automatiquement dans jellyfin-web',
+                    injectHelp: 'Charge /BetterGroup/client.js automatiquement. Redémarrez ou rafraîchissez (Ctrl+F5) après modification.',
+                    replaceSyncPlay: 'Remplacer le SyncPlay intégré de Jellyfin',
+                    replaceSyncPlayHelp: 'Retire « syncPlay/plugin » de /web/config.json en mémoire et remplace les boutons SyncPlay par Better Group.',
+                    navEntry: 'Afficher Watch Party dans le menu et l\'en-tête',
+                    publicUrl: 'URL publique Jellyfin (facultatif)',
+                    publicUrlHelp: 'Utilisée pour générer les liens /BetterGroup/Join/{code} derrière un reverse proxy.',
+                    syncEngine: 'Paramètres du moteur de sync',
+                    barrierWait: 'Délai maximal de la barrière de préparation (secondes)',
+                    barrierWaitHelp: 'Temps maximal d\'attente des participants avant de démarrer la lecture ensemble.',
+                    stallGrace: 'Délai de tolérance en cas de buffering spectateur (secondes)',
+                    stallGraceHelp: 'Pause maximale du groupe lorsqu\'un spectateur met en mémoire tampon avant reprise automatique.',
+                    stallCooldown: 'Délai minimal entre deux pauses par spectateur (secondes)',
+                    maxDriftDirect: 'Dérive max corrigée par vitesse — Direct Play (ms)',
+                    maxDriftTranscode: 'Dérive max corrigée par vitesse — Transcode / HLS (ms)',
+                    hostBridge: 'Résilience hôte & passerelle TV',
+                    hostGrace: 'Délai de grâce si l\'hôte se déconnecte (secondes)',
+                    autoPromote: 'Promouvoir un autre participant si l\'hôte reste absent',
+                    nativeBridge: 'Activer la passerelle TV / applications natives (ISessionManager)',
+                    nativeBridgeHelp: 'Permet de synchroniser une session Android TV, Apple TV, Swiftfin ou Kodi appartenant au membre.',
+                    save: 'Enregistrer',
+                    activeRooms: 'Watch Parties actives',
+                    refresh: 'Actualiser',
+                    noRooms: 'Aucun salon actif pour le moment.',
+                    closeRoom: 'Fermer',
+                    members: '{0} participant(s)',
+                    hostLabel: 'Hôte : {0}'
+                },
+                es: {
+                    intro: 'Watch Party y reproductor grupal perfectamente sincronizado para Jellyfin. Reemplaza SyncPlay nativo con ajuste elástico de velocidad sin reiniciar FFmpeg, sincronización NTP y control estricto del anfitrión.',
+                    integration: 'Cliente web y reemplazo de SyncPlay',
+                    replaceSyncPlay: 'Reemplazar SyncPlay integrado de Jellyfin',
+                    save: 'Guardar',
+                    activeRooms: 'Salas activas',
+                    refresh: 'Actualizar',
+                    noRooms: 'No hay salas activas.',
+                    closeRoom: 'Cerrar'
+                },
+                de: {
+                    intro: 'Synchronisiertes Watch-Party-System für Jellyfin. Ersetzt das integrierte SyncPlay mit elastischer Geschwindigkeitsanpassung ohne FFmpeg-Neustarts, NTP-Taktsynchronisation und strenger Host-Steuerung.',
+                    integration: 'Webclient & SyncPlay-Ersatz',
+                    replaceSyncPlay: 'Integriertes Jellyfin SyncPlay ersetzen',
+                    save: 'Speichern',
+                    activeRooms: 'Aktive Gruppen',
+                    refresh: 'Aktualisieren',
+                    noRooms: 'Keine aktiven Gruppen.',
+                    closeRoom: 'Schließen'
+                },
+                en: {
+                    noRooms: 'No active rooms right now.',
+                    closeRoom: 'Close',
+                    members: '{0} member(s)',
+                    hostLabel: 'Host: {0}'
+                }
+            };
+
+            function locale() { return document.documentElement.getAttribute('lang') || navigator.language || 'en'; }
+            function lang() { var two = locale().split(/[-_]/)[0].toLowerCase(); return I18N[two] ? two : 'en'; }
+            function t(key) {
+                var s = (I18N[lang()] || {})[key];
+                if (s == null) s = I18N.en[key];
+                if (s == null) return key;
+                var args = Array.prototype.slice.call(arguments, 1);
+                return s.replace(/\{(\d+)\}/g, function (_, i) { return args[i] != null ? args[i] : ''; });
+            }
+
+            function translatePage() {
+                if (lang() === 'en') return;
+                [].forEach.call(page.querySelectorAll('[data-i18n]'), function (el) {
+                    var s = (I18N[lang()] || {})[el.getAttribute('data-i18n')];
+                    if (s) el.innerHTML = s;
+                });
+            }
+
+            function $(id) { return page.querySelector('#' + id); }
+
+            function load() {
+                Dashboard.showLoadingMsg();
+                return ApiClient.getPluginConfiguration(pluginId).then(function (c) {
+                    textFields.forEach(function (k) { $(k).value = c[k] || ''; });
+                    numFields.forEach(function (k) { $(k).value = c[k] != null ? c[k] : 0; });
+                    boolFields.forEach(function (k) { $(k).checked = !!c[k]; });
+                    Dashboard.hideLoadingMsg();
+                });
+            }
+
+            function save() {
+                return ApiClient.getPluginConfiguration(pluginId).then(function (c) {
+                    textFields.forEach(function (k) { c[k] = $(k).value.trim(); });
+                    numFields.forEach(function (k) { c[k] = parseInt($(k).value, 10) || 0; });
+                    boolFields.forEach(function (k) { c[k] = $(k).checked; });
+                    return ApiClient.updatePluginConfiguration(pluginId, c);
+                });
+            }
+
+            function loadRooms() {
+                var box = $('ActiveRoomsBox');
+                ApiClient.ajax({
+                    type: 'GET',
+                    url: ApiClient.getUrl('BetterGroup/Rooms', { all: true }),
+                    dataType: 'json'
+                }).then(function (res) {
+                    var rooms = (res && res.rooms) || [];
+                    if (!rooms.length) {
+                        box.textContent = t('noRooms');
+                        return;
+                    }
+                    box.innerHTML = '';
+                    rooms.forEach(function (r) {
+                        var row = document.createElement('div');
+                        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:1em;padding:.6em .8em;margin-bottom:.4em;border-radius:.3em;background:rgba(128,128,128,.12);';
+                        var info = document.createElement('div');
+                        info.textContent = r.joinCode + ' · ' + (r.currentItem ? r.currentItem.title : r.name) +
+                            ' (' + r.state + ') — ' + t('hostLabel', r.hostUsername) + ' · ' + t('members', r.memberCount);
+                        var btn = document.createElement('button');
+                        btn.type = 'button';
+                        btn.className = 'emby-button raised';
+                        btn.textContent = t('closeRoom');
+                        btn.addEventListener('click', function () {
+                            ApiClient.ajax({
+                                type: 'DELETE',
+                                url: ApiClient.getUrl('BetterGroup/Rooms/' + encodeURIComponent(r.joinCode))
+                            }).then(loadRooms);
+                        });
+                        row.appendChild(info);
+                        row.appendChild(btn);
+                        box.appendChild(row);
+                    });
+                }).catch(function () {
+                    box.textContent = t('noRooms');
+                });
+            }
+
+            page.addEventListener('pageshow', function () {
+                translatePage();
+                load();
+                loadRooms();
+            });
+
+            $('RefreshRoomsBtn').addEventListener('click', loadRooms);
+
+            page.querySelector('#BetterGroupConfigForm').addEventListener('submit', function (e) {
+                e.preventDefault();
+                Dashboard.showLoadingMsg();
+                save().then(Dashboard.processPluginConfigurationUpdateResult);
+                return false;
+            });
+        })();
+    </script>
+</div>
+</body>
+</html>

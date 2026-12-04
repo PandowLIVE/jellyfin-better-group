@@ -1,0 +1,11 @@
+[
+  {
+    "guid": "b84e7c31-92a4-4f6b-8d19-5c3e90a14f72",
+    "name": "Better Group",
+    "overview": "Flawless synchronized Watch Party & Group Player for Jellyfin",
+    "description": "Replaces Jellyfin's built-in SyncPlay with a zero-thrash 3-tier elastic playback sync engine, NTP clock synchronization, transcode offset calibration, shareable invite lobbies, strict host-only playback/episode/skip-intro controls, and optional TV/native session bridging.",
+    "owner": "PandowLIVE",
+    "category": "General",
+    "versions": []
+  }
+]
