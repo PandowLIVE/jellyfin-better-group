@@ -45,4 +45,10 @@ public class PluginConfiguration : BasePluginConfiguration
 
     /// <summary>Gets or sets the maximum drift (ms) corrected by playbackRate slewing on transcoded streams.</summary>
     public int MaxDriftTranscodeMs { get; set; } = 5000;
+
+    /// <summary>Gets or sets the settle delay (ms) after play/resume/seek before sync adjustments begin.</summary>
+    public int SyncSettleDelayMs { get; set; } = 4000;
+
+    /// <summary>Gets or sets the maximum drift (ms) corrected smoothly via gentle playbackRate slewing before seeking.</summary>
+    public int SoftSyncCeilingMs { get; set; } = 15000;
 }

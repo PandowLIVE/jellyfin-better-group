@@ -156,6 +156,8 @@ public sealed class BetterGroupController : ControllerBase
             nativeBridge = c.EnableNativeSessionBridge,
             maxDriftDirectMs = c.MaxDriftDirectPlayMs,
             maxDriftTranscodeMs = c.MaxDriftTranscodeMs,
+            syncSettleDelayMs = c.SyncSettleDelayMs,
+            softSyncCeilingMs = c.SoftSyncCeilingMs,
             publicBaseUrl = string.IsNullOrWhiteSpace(c.PublicBaseUrl) ? null : c.PublicBaseUrl.TrimEnd('/'),
             serverNowMs = _clock.UtcNowMs
         });

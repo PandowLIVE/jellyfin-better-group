@@ -8,11 +8,19 @@
 
     // ------------------------------------------------------------------ pure sync core (shared with Node tests)
 
-    const DEADBAND_MS = 20;
-    const MIN_RATE = 0.93;
-    const MAX_RATE = 1.08;
-    const RATE_GAIN = 0.13;
-    const HARD_SEEK_COOLDOWN_MS = 4000;
+    const SETTLE_DELAY_MS = 4000;
+    const DRIFT_DWELL_MS = 2500;
+    const ENTER_SLEW_MS = 120;
+    const EXIT_SLEW_MS = 80;
+    const RATE_UPDATE_INTERVAL_MS = 2000;
+    const SEEK_DRIFT_THRESHOLD_MS = 15000;
+    const SEEK_DWELL_MS = 3000;
+    const ANY_SEEK_COOLDOWN_MS = 12000;
+    const EMA_ALPHA = 0.25;
+    const MIN_RATE = 0.965;
+    const MAX_RATE = 1.035;
+    const DEADBAND_MS = ENTER_SLEW_MS;
+    const HARD_SEEK_COOLDOWN_MS = ANY_SEEK_COOLDOWN_MS;
     const BUFFER_MARGIN_SEC = 0.35;
 
     function nowMonoMs() {
@@ -57,7 +65,8 @@
             this.itemId = null;
             this.playMethod = 'DirectPlay';
             this.offsetMs = 0;
-            this.hasHlsStartOffset = false;
+            this.hlsHintStartMs = 0;
+            this.calibratedFromTicks = false;
             this.lastCalibratedAtMs = 0;
         }
 
@@ -65,11 +74,12 @@
             this.itemId = itemId;
             this.playMethod = 'DirectPlay';
             this.offsetMs = 0;
-            this.hasHlsStartOffset = false;
+            this.hlsHintStartMs = 0;
+            this.calibratedFromTicks = false;
             this.lastCalibratedAtMs = 0;
         }
 
-        calibrateFromTicks(positionTicks, videoCurrentTimeSec, playMethod, itemId) {
+        calibrateFromTicks(positionTicks, videoCurrentTimeSec, playMethod, itemId, isStablePlaying = true) {
             if (typeof positionTicks !== 'number' || !Number.isFinite(positionTicks)) return;
             if (itemId && this.itemId && itemId !== this.itemId) {
                 this.reset(itemId);
@@ -78,16 +88,21 @@
             }
             if (playMethod) this.playMethod = playMethod;
 
+            // Avoid corrupting calibrated offset while paused or mid-buffer
+            if (!isStablePlaying && this.calibratedFromTicks) return;
+
             const mediaMs = positionTicks / 10000;
             const videoMs = (Number.isFinite(videoCurrentTimeSec) ? videoCurrentTimeSec : 0) * 1000;
             const candidate = mediaMs - videoMs;
 
-            // DirectPlay typically has ~0 offset; ignore tiny sub-40ms sampling jitter
-            if (this.playMethod === 'DirectPlay' && Math.abs(candidate) < 60 && !this.hasHlsStartOffset) {
+            if (this.playMethod === 'DirectPlay' && Math.abs(candidate) < 80 && !this.hlsHintStartMs) {
                 this.offsetMs = 0;
+            } else if (this.calibratedFromTicks && Math.abs(candidate - this.offsetMs) < 300) {
+                this.offsetMs = 0.3 * candidate + 0.7 * this.offsetMs;
             } else {
                 this.offsetMs = candidate;
             }
+            this.calibratedFromTicks = true;
             this.lastCalibratedAtMs = nowMonoMs();
         }
 
@@ -99,28 +114,139 @@
             if (!Number.isFinite(ticks)) return;
             if (itemId && itemId !== this.itemId) this.reset(itemId);
             this.playMethod = 'Transcode';
-            this.offsetMs = ticks / 10000;
-            this.hasHlsStartOffset = true;
+            this.hlsHintStartMs = ticks / 10000;
             this.lastCalibratedAtMs = nowMonoMs();
+        }
+
+        effectiveOffsetMs(video) {
+            if (this.calibratedFromTicks) return this.offsetMs;
+            if (this.hlsHintStartMs > 0 && video && Number.isFinite(video.currentTime)) {
+                // Distinguish PTS-reset HLS (video.currentTime near 0) from -copyts HLS (video.currentTime already near StartTimeTicks)
+                return (video.currentTime * 1000) < (this.hlsHintStartMs * 0.5) ? this.hlsHintStartMs : 0;
+            }
+            return this.offsetMs;
         }
 
         getMediaTimeMs(video) {
             const t = video && Number.isFinite(video.currentTime) ? video.currentTime * 1000 : 0;
-            return Math.max(0, t + this.offsetMs);
+            return Math.max(0, t + this.effectiveOffsetMs(video));
         }
 
-        toVideoTimeSec(mediaMs) {
-            return Math.max(0, (mediaMs - this.offsetMs) / 1000);
+        toVideoTimeSec(mediaMs, video = null) {
+            return Math.max(0, (mediaMs - this.effectiveOffsetMs(video)) / 1000);
         }
     }
 
-    function computePlaybackRate(driftMs, maxSlewMs) {
-        const abs = Math.abs(driftMs);
-        if (abs <= DEADBAND_MS) return 1.0;
-        if (abs > maxSlewMs) return null;
-        const raw = 1.0 + RATE_GAIN * (driftMs / 1000);
-        const clamped = Math.max(MIN_RATE, Math.min(MAX_RATE, raw));
-        return Math.round(clamped * 200) / 200;
+    function computeGentlePlaybackRate(emaDriftMs, currentRate = 1.0, softCeilingMs = SEEK_DRIFT_THRESHOLD_MS) {
+        const abs = Math.abs(emaDriftMs);
+        if (currentRate === 1.0 && abs <= ENTER_SLEW_MS) return 1.0;
+        if (currentRate !== 1.0 && abs <= EXIT_SLEW_MS) return 1.0;
+        if (abs > softCeilingMs) return null;
+        const sign = emaDriftMs >= 0 ? 1 : -1;
+        let rate;
+        if (abs <= 1000) rate = 1.0 + sign * 0.01;
+        else if (abs <= 3000) rate = 1.0 + sign * 0.02;
+        else rate = 1.0 + sign * 0.035;
+        return Math.round(rate * 1000) / 1000;
+    }
+
+    function computePlaybackRate(driftMs, maxSlewMs = SEEK_DRIFT_THRESHOLD_MS) {
+        return computeGentlePlaybackRate(driftMs, 1.0, maxSlewMs);
+    }
+
+    class SmoothSyncTracker {
+        constructor() {
+            this.settleUntilMs = 0;
+            this.emaDriftMs = null;
+            this.driftAboveEnterSinceMs = null;
+            this.driftAboveSeekSinceMs = null;
+            this.lastRateUpdateAtMs = -Infinity;
+            this.lastSeekAtMs = -Infinity;
+            this.currentRate = 1.0;
+        }
+
+        enterSettle(localNowMs, durationMs = SETTLE_DELAY_MS) {
+            this.settleUntilMs = Math.max(this.settleUntilMs, localNowMs + Math.max(0, durationMs));
+            this.emaDriftMs = null;
+            this.driftAboveEnterSinceMs = null;
+            this.driftAboveSeekSinceMs = null;
+            this.currentRate = 1.0;
+        }
+
+        recordSeek(localNowMs, settleDurationMs = SETTLE_DELAY_MS) {
+            this.lastSeekAtMs = localNowMs;
+            this.settleUntilMs = localNowMs + Math.max(0, settleDurationMs);
+            this.emaDriftMs = null;
+            this.driftAboveEnterSinceMs = null;
+            this.driftAboveSeekSinceMs = null;
+            this.currentRate = 1.0;
+        }
+
+        evaluate({
+            rawDriftMs,
+            localNowMs,
+            softCeilingMs = SEEK_DRIFT_THRESHOLD_MS,
+            settleDelayMs = SETTLE_DELAY_MS,
+            isBuffered = false,
+        }) {
+            if (localNowMs < this.settleUntilMs) {
+                this.currentRate = 1.0;
+                return { action: 'hold', rate: 1.0, emaDriftMs: rawDriftMs, settling: true };
+            }
+
+            this.emaDriftMs = this.emaDriftMs === null
+                ? rawDriftMs
+                : (EMA_ALPHA * rawDriftMs + (1 - EMA_ALPHA) * this.emaDriftMs);
+
+            const absEma = Math.abs(this.emaDriftMs);
+            if (absEma > ENTER_SLEW_MS) {
+                if (this.driftAboveEnterSinceMs === null) this.driftAboveEnterSinceMs = localNowMs;
+            } else if (absEma <= EXIT_SLEW_MS) {
+                this.driftAboveEnterSinceMs = null;
+            }
+
+            if (absEma > softCeilingMs) {
+                if (this.driftAboveSeekSinceMs === null) this.driftAboveSeekSinceMs = localNowMs;
+            } else {
+                this.driftAboveSeekSinceMs = null;
+            }
+
+            // Last-resort catch-up seek only when drift exceeds softCeilingMs continuously for >= SEEK_DWELL_MS
+            if (this.driftAboveSeekSinceMs !== null
+                && (localNowMs - this.driftAboveSeekSinceMs >= SEEK_DWELL_MS)
+                && (localNowMs - this.lastSeekAtMs >= ANY_SEEK_COOLDOWN_MS)) {
+                const ema = this.emaDriftMs;
+                this.recordSeek(localNowMs, settleDelayMs);
+                return { action: isBuffered ? 'fastSeek' : 'hardSeek', rate: 1.0, emaDriftMs: ema, settling: false };
+            }
+
+            // Wait for sustained drift dwell before leaving 1.00x
+            if (this.currentRate === 1.0) {
+                if (this.driftAboveEnterSinceMs === null || (localNowMs - this.driftAboveEnterSinceMs < DRIFT_DWELL_MS)) {
+                    return { action: 'hold', rate: 1.0, emaDriftMs: this.emaDriftMs, settling: false };
+                }
+            }
+
+            let desired = computeGentlePlaybackRate(this.emaDriftMs, this.currentRate, softCeilingMs);
+            if (desired === null) {
+                desired = this.emaDriftMs >= 0 ? MAX_RATE : MIN_RATE;
+            }
+
+            if (desired !== this.currentRate) {
+                const returningToNormal = desired === 1.0 && absEma <= EXIT_SLEW_MS;
+                if (returningToNormal || (localNowMs - this.lastRateUpdateAtMs >= RATE_UPDATE_INTERVAL_MS)) {
+                    this.currentRate = desired;
+                    this.lastRateUpdateAtMs = localNowMs;
+                }
+            }
+
+            return {
+                action: this.currentRate === 1.0 ? 'hold' : 'slew',
+                rate: this.currentRate,
+                emaDriftMs: this.emaDriftMs,
+                settling: false,
+            };
+        }
     }
 
     function isTimeBuffered(bufferedRanges, timeSec, headroomSec = BUFFER_MARGIN_SEC) {
@@ -148,17 +274,19 @@
             serverNowMs,
             mediaTimeMs,
             playMethod,
-            maxDriftDirectMs = 3500,
-            maxDriftTranscodeMs = 5000,
+            softSyncCeilingMs = SEEK_DRIFT_THRESHOLD_MS,
+            syncSettleDelayMs = SETTLE_DELAY_MS,
             bufferedRanges = null,
             toVideoTimeSec = (ms) => ms / 1000,
             lastHardSeekAtMs = 0,
+            lastSeekAtMs = lastHardSeekAtMs,
             localNowMs = nowMonoMs(),
             detachedLocal = false,
             isPaused = true,
             isHost = false,
             hostScrubbing = false,
             hostGraceActive = false,
+            tracker = null,
         } = opts;
 
         if (!room || !room.currentItem || room.state === 'lobby') {
@@ -186,7 +314,7 @@
                 }
                 const targetMs = computeTargetPositionMs(room, serverNowMs);
                 const driftMs = targetMs - mediaTimeMs;
-                if (Math.abs(driftMs) > 600) {
+                if (Math.abs(driftMs) > 800) {
                     return { action: 'reanchorHost', targetMs: mediaTimeMs, rate: 1.0, driftMs: 0 };
                 }
                 return { action: 'none', rate: 1.0, driftMs: Math.round(driftMs) };
@@ -204,7 +332,11 @@
 
         if (room.state === 'preparing' || room.state === 'paused' || room.state === 'buffering') {
             if (!isPaused) return { action: 'pause', targetMs, targetVideoSec, rate: 1.0, driftMs };
-            if (Math.abs(driftMs) > 250 && isTimeBuffered(bufferedRanges, targetVideoSec, 0.1)) {
+            const lastSeek = tracker ? tracker.lastSeekAtMs : lastSeekAtMs;
+            if (Math.abs(driftMs) > 2000
+                && (localNowMs - lastSeek >= ANY_SEEK_COOLDOWN_MS)
+                && isTimeBuffered(bufferedRanges, targetVideoSec, 0.1)) {
+                if (tracker) tracker.recordSeek(localNowMs, syncSettleDelayMs);
                 return { action: 'fastSeek', targetMs, targetVideoSec, rate: 1.0, driftMs };
             }
             return { action: 'none', targetMs, targetVideoSec, rate: 1.0, driftMs };
@@ -216,23 +348,36 @@
             return { action: 'scheduleStart', waitMs, targetMs: room.anchorPositionMs, targetVideoSec: toVideoTimeSec(room.anchorPositionMs), rate: 1.0, driftMs };
         }
 
-        const isTranscode = playMethod && playMethod !== 'DirectPlay';
-        const maxSlewMs = isTranscode ? maxDriftTranscodeMs : maxDriftDirectMs;
-        const rate = computePlaybackRate(driftMs, maxSlewMs);
+        const buffered = isTimeBuffered(bufferedRanges, targetVideoSec, BUFFER_MARGIN_SEC);
+        if (tracker) {
+            const res = tracker.evaluate({
+                rawDriftMs: driftMs,
+                localNowMs,
+                softCeilingMs: softSyncCeilingMs,
+                settleDelayMs: syncSettleDelayMs,
+                isBuffered: buffered,
+            });
+            if (res.action === 'fastSeek' || res.action === 'hardSeek') {
+                return { action: res.action, targetMs, targetVideoSec, rate: 1.0, driftMs: res.emaDriftMs };
+            }
+            return {
+                action: isPaused ? 'playAndSlew' : 'slew',
+                rate: res.rate,
+                targetMs,
+                targetVideoSec,
+                driftMs: res.emaDriftMs,
+                settling: res.settling,
+            };
+        }
 
+        // Stateless fallback (direct unit calls without SmoothSyncTracker)
+        const rate = computeGentlePlaybackRate(driftMs, 1.0, softSyncCeilingMs);
         if (rate !== null) {
             return { action: isPaused ? 'playAndSlew' : 'slew', rate, targetMs, targetVideoSec, driftMs };
         }
-
-        if (isTimeBuffered(bufferedRanges, targetVideoSec, BUFFER_MARGIN_SEC)) {
-            return { action: 'fastSeek', targetMs, targetVideoSec, rate: 1.0, driftMs };
+        if (localNowMs - lastSeekAtMs >= ANY_SEEK_COOLDOWN_MS) {
+            return { action: buffered ? 'fastSeek' : 'hardSeek', targetMs, targetVideoSec, rate: 1.0, driftMs };
         }
-
-        if (localNowMs - lastHardSeekAtMs >= HARD_SEEK_COOLDOWN_MS) {
-            return { action: 'hardSeek', targetMs, targetVideoSec, rate: 1.0, driftMs };
-        }
-
-        // Cooldown active: hold slightly clamped slew while stream catches up
         return {
             action: isPaused ? 'playAndSlew' : 'slew',
             rate: driftMs > 0 ? MAX_RATE : MIN_RATE,
@@ -318,6 +463,8 @@
     rootScope.__betterGroupCore = {
         ClockSync,
         MediaClock,
+        SmoothSyncTracker,
+        computeGentlePlaybackRate,
         computePlaybackRate,
         isTimeBuffered,
         computeTargetPositionMs,
@@ -325,6 +472,14 @@
         isBlockedViewerSeekKey,
         ViewerController,
         DEADBAND_MS,
+        ENTER_SLEW_MS,
+        EXIT_SLEW_MS,
+        SETTLE_DELAY_MS,
+        DRIFT_DWELL_MS,
+        RATE_UPDATE_INTERVAL_MS,
+        SEEK_DRIFT_THRESHOLD_MS,
+        SEEK_DWELL_MS,
+        ANY_SEEK_COOLDOWN_MS,
         MIN_RATE,
         MAX_RATE,
         HARD_SEEK_COOLDOWN_MS,
@@ -337,7 +492,7 @@
     // ------------------------------------------------------------------ browser app
 
     if (window.__betterGroup) return;
-    window.__betterGroup = { version: '1.0.3', core: rootScope.__betterGroupCore };
+    window.__betterGroup = { version: '1.0.4', core: rootScope.__betterGroupCore };
 
     const ROUTE = 'bettergroup';
     const JOIN_STORAGE_KEY = 'bg_join';
@@ -535,13 +690,7 @@ html.bg-viewer-locked [data-action="skip"] {
 }
 .bg-headerButton.bg-in-room .bg-header-dot { display: block; }
 
-.bg-osdButton { position: relative; display: inline-flex !important; align-items: center; gap: .35em; }
-.bg-osd-pill {
-    font-size: .72em; font-weight: 600; padding: .15em .45em; border-radius: 999px;
-    background: rgba(46, 204, 113, .22); color: #7ef2ad; white-space: nowrap;
-}
-.bg-osd-pill.warn { background: rgba(241, 196, 15, .25); color: #f9dc6d; }
-.bg-osd-pill.local { background: rgba(52, 152, 219, .28); color: #8ad3ff; }
+.bg-osdButton { position: relative; display: inline-flex !important; align-items: center; }
 
 .bg-hud-panel {
     position: fixed; right: 1.25em; bottom: 5.5em; z-index: 2147483000;
@@ -734,6 +883,7 @@ html.bg-viewer-locked [data-action="skip"] {
     let cfg = null;
     const clockSync = new ClockSync(8);
     const mediaClock = new MediaClock();
+    const syncTracker = new SmoothSyncTracker();
 
     const state = {
         room: null,
@@ -752,6 +902,8 @@ html.bg-viewer-locked [data-action="skip"] {
         scheduledStartTimer: null,
         programmaticKind: null,
         programmaticUntil: 0,
+        programmaticSeekUntil: 0,
+        bufferingSinceMs: null,
         lastValidMediaMs: 0,
         hostSeekDebounce: null,
         hostScrubbing: false,
@@ -775,8 +927,9 @@ html.bg-viewer-locked [data-action="skip"] {
         onRevertSeek: (authoritativeMs) => {
             const v = currentVideo();
             if (!v) return;
+            state.programmaticSeekUntil = nowMonoMs() + 2500;
             withProgrammaticGuard('seek', () => {
-                v.currentTime = mediaClock.toVideoTimeSec(authoritativeMs);
+                v.currentTime = mediaClock.toVideoTimeSec(authoritativeMs, v);
             });
             toast(t('viewerLockHint'));
         },
@@ -980,12 +1133,17 @@ html.bg-viewer-locked [data-action="skip"] {
         const prevRoom = state.room;
         const itemChanged = !prevRoom || !prevRoom.currentItem || !room.currentItem
             || prevRoom.currentItem.itemId !== room.currentItem.itemId;
+        const enteredPlaying = room.state === 'playing' && (!prevRoom || prevRoom.state !== 'playing' || prevRoom.epoch !== room.epoch);
         state.room = room;
         viewerCtrl.setRole(isHost());
 
+        const settleMs = cfg && typeof cfg.syncSettleDelayMs === 'number' ? cfg.syncSettleDelayMs : SETTLE_DELAY_MS;
         if (itemChanged && room.currentItem) {
             mediaClock.reset(room.currentItem.itemId);
             state.lastLaunchItemId = null;
+            syncTracker.enterSettle(nowMonoMs(), settleMs);
+        } else if (enteredPlaying) {
+            syncTracker.enterSettle(nowMonoMs(), settleMs);
         }
 
         // Launch player if the watch party started or switched episodes and we aren't already playing that item.
@@ -1057,11 +1215,13 @@ html.bg-viewer-locked [data-action="skip"] {
                     const body = JSON.parse(init.body);
                     const v = currentVideo();
                     if (body && typeof body.PositionTicks === 'number') {
+                        const isStablePlaying = !!(v && !v.paused && v.readyState >= 3 && v.currentTime > 0.2);
                         mediaClock.calibrateFromTicks(
                             body.PositionTicks,
                             v ? v.currentTime : 0,
                             body.PlayMethod,
-                            body.ItemId
+                            body.ItemId,
+                            isStablePlaying
                         );
                     }
                     // If Host switched to a different Jellyfin item locally while hosting, sync the group to it
@@ -1120,6 +1280,17 @@ html.bg-viewer-locked [data-action="skip"] {
             }
             const res = viewerCtrl.handleUserPlay(mediaMs);
             if (res.scope === 'localResync') {
+                const settleMs = cfg && typeof cfg.syncSettleDelayMs === 'number' ? cfg.syncSettleDelayMs : SETTLE_DELAY_MS;
+                const liveTargetMs = computeTargetPositionMs(state.room, clockSync.serverNow());
+                const softCeil = cfg && typeof cfg.softSyncCeilingMs === 'number' ? cfg.softSyncCeilingMs : SEEK_DRIFT_THRESHOLD_MS;
+                if (Math.abs(liveTargetMs - mediaMs) > softCeil) {
+                    const targetSec = mediaClock.toVideoTimeSec(liveTargetMs, v);
+                    state.programmaticSeekUntil = nowMonoMs() + 2500;
+                    syncTracker.recordSeek(nowMonoMs(), settleMs);
+                    withProgrammaticGuard('seek', () => { v.currentTime = targetSec; });
+                } else {
+                    syncTracker.enterSettle(nowMonoMs(), settleMs);
+                }
                 applySyncTick();
             }
         });
@@ -1143,6 +1314,9 @@ html.bg-viewer-locked [data-action="skip"] {
             if (!state.room || state.room.state === 'lobby' || isProgrammatic('seek')) return;
             const mediaMs = mediaClock.getMediaTimeMs(v);
             if (!isHost()) {
+                // Ignore async programmatic seeks and small internal MSE/HLS segment alignments
+                if (nowMonoMs() <= state.programmaticSeekUntil) return;
+                if (Math.abs(mediaMs - state.lastValidMediaMs) < 2500) return;
                 const targetMs = computeTargetPositionMs(state.room, clockSync.serverNow());
                 viewerCtrl.handleUserSeek(mediaMs, targetMs || state.lastValidMediaMs);
                 return;
@@ -1204,9 +1378,10 @@ html.bg-viewer-locked [data-action="skip"] {
 
         if (state.room.state === 'preparing') {
             if (isHost() && state.hostScrubbing) return;
-            const targetSec = mediaClock.toVideoTimeSec(state.room.anchorPositionMs || 0);
+            const targetSec = mediaClock.toVideoTimeSec(state.room.anchorPositionMs || 0, v);
             if (!v.paused) withProgrammaticGuard('pause', () => v.pause());
-            if (!isHost() && Math.abs((v.currentTime || 0) - targetSec) > 0.4) {
+            if (!isHost() && Math.abs((v.currentTime || 0) - targetSec) > 0.6) {
+                state.programmaticSeekUntil = nowMonoMs() + 2500;
                 withProgrammaticGuard('seek', () => { v.currentTime = targetSec; });
             }
             maybeReportReady(v);
@@ -1216,15 +1391,17 @@ html.bg-viewer-locked [data-action="skip"] {
         const mediaMs = mediaClock.getMediaTimeMs(v);
         state.lastValidMediaMs = mediaMs;
         const localNow = nowMonoMs();
+        const settleMs = cfg && typeof cfg.syncSettleDelayMs === 'number' ? cfg.syncSettleDelayMs : SETTLE_DELAY_MS;
+        const softCeil = cfg && typeof cfg.softSyncCeilingMs === 'number' ? cfg.softSyncCeilingMs : SEEK_DRIFT_THRESHOLD_MS;
         const decision = chooseSyncAction({
             room: state.room,
             serverNowMs: clockSync.serverNow(),
             mediaTimeMs: mediaMs,
             playMethod: mediaClock.playMethod,
-            maxDriftDirectMs: cfg ? cfg.maxDriftDirectMs : 3500,
-            maxDriftTranscodeMs: cfg ? cfg.maxDriftTranscodeMs : 5000,
+            softSyncCeilingMs: softCeil,
+            syncSettleDelayMs: settleMs,
             bufferedRanges: v.buffered,
-            toVideoTimeSec: (ms) => mediaClock.toVideoTimeSec(ms),
+            toVideoTimeSec: (ms) => mediaClock.toVideoTimeSec(ms, v),
             lastHardSeekAtMs: state.lastHardSeekAtMs,
             localNowMs: localNow,
             detachedLocal: viewerCtrl.detachedLocal,
@@ -1232,6 +1409,7 @@ html.bg-viewer-locked [data-action="skip"] {
             isHost: isHost(),
             hostScrubbing: state.hostScrubbing,
             hostGraceActive: localNow < state.hostGraceUntil,
+            tracker: syncTracker,
         });
 
         state.lastDriftMs = Math.round(decision.driftMs || 0);
@@ -1254,12 +1432,14 @@ html.bg-viewer-locked [data-action="skip"] {
         if (decision.action === 'scheduleStart') {
             if (v.playbackRate !== 1.0) v.playbackRate = 1.0;
             if (!v.paused) withProgrammaticGuard('pause', () => v.pause());
-            if (!isHost() && Math.abs((v.currentTime || 0) - decision.targetVideoSec) > 0.35) {
+            if (!isHost() && Math.abs((v.currentTime || 0) - decision.targetVideoSec) > 0.6) {
+                state.programmaticSeekUntil = localNow + 2500;
                 withProgrammaticGuard('seek', () => { v.currentTime = decision.targetVideoSec; });
             }
             if (!state.scheduledStartTimer) {
                 state.scheduledStartTimer = setTimeout(() => {
                     state.scheduledStartTimer = null;
+                    syncTracker.enterSettle(nowMonoMs(), settleMs);
                     v.playbackRate = 1.0;
                     if (v.paused) {
                         withProgrammaticGuard('play', () => { v.play().catch(() => {}); });
@@ -1270,18 +1450,20 @@ html.bg-viewer-locked [data-action="skip"] {
         }
 
         if (decision.action === 'slew' || decision.action === 'playAndSlew') {
-            // Setting playbackRate does NOT fire play/pause/seek events — never arm programmatic guard unnecessarily!
             v.preservesPitch = true;
             v.mozPreservesPitch = true;
             v.webkitPreservesPitch = true;
             if (v.playbackRate !== decision.rate) v.playbackRate = decision.rate;
             if (decision.action === 'playAndSlew' && v.paused) {
+                syncTracker.enterSettle(localNow, settleMs);
                 withProgrammaticGuard('play', () => { v.play().catch(() => {}); });
             }
             return;
         }
 
         if (decision.action === 'fastSeek') {
+            state.lastHardSeekAtMs = localNow;
+            state.programmaticSeekUntil = localNow + 2500;
             v.playbackRate = 1.0;
             withProgrammaticGuard('all', () => {
                 v.currentTime = decision.targetVideoSec;
@@ -1292,6 +1474,7 @@ html.bg-viewer-locked [data-action="skip"] {
 
         if (decision.action === 'hardSeek' && state.room.currentItem) {
             state.lastHardSeekAtMs = localNow;
+            state.programmaticSeekUntil = localNow + 2500;
             v.playbackRate = 1.0;
             withProgrammaticGuard('seek', () => {
                 if (mediaClock.playMethod === 'DirectPlay') {
@@ -1307,7 +1490,14 @@ html.bg-viewer-locked [data-action="skip"] {
         if (!state.room || state.transportMode === 'disconnected') return;
         const v = currentVideo();
         const mediaMs = v ? mediaClock.getMediaTimeMs(v) : 0;
-        const buffering = !!(v && state.room.state === 'playing' && !viewerCtrl.detachedLocal && !v.paused && v.readyState < 3);
+        const now = nowMonoMs();
+        const rawBuffering = !!(v && state.room.state === 'playing' && !viewerCtrl.detachedLocal && !v.paused && v.readyState < 3);
+        if (rawBuffering) {
+            if (state.bufferingSinceMs === null) state.bufferingSinceMs = now;
+        } else {
+            state.bufferingSinceMs = null;
+        }
+        const buffering = state.bufferingSinceMs !== null && (now - state.bufferingSinceMs >= 1500);
         sendCommand('telemetry', {
             positionMs: mediaMs,
             driftMs: state.lastDriftMs,
@@ -1527,31 +1717,17 @@ html.bg-viewer-locked [data-action="skip"] {
             return;
         }
 
-        // Inject OSD button
+        // Inject clean icon-only OSD button (no +ms pill)
         const osdButtons = document.querySelector('.videoOsdBottom .buttons, .videoOsdBottom-buttons');
         if (osdButtons && !osdButtons.querySelector('.bg-osdButton')) {
             const osdBtn = h('button', {
                 type: 'button',
                 class: 'paper-icon-button-light autoSize bg-osdButton',
                 title: t('watchParty'),
+                'aria-label': t('watchParty'),
                 onclick: () => { state.hudOpen = !state.hudOpen; renderVideoOverlays(); },
-            }, icon('groups'), h('span', { class: 'bg-osd-pill' }));
+            }, icon('groups'));
             osdButtons.append(osdBtn);
-        }
-
-        const pill = document.querySelector('.bg-osdButton .bg-osd-pill');
-        if (pill) {
-            if (viewerCtrl.detachedLocal) {
-                pill.className = 'bg-osd-pill local';
-                pill.textContent = t('pausedLocally');
-            } else if (state.room.state === 'playing') {
-                const abs = Math.abs(state.lastDriftMs);
-                pill.className = 'bg-osd-pill' + (abs > 250 ? ' warn' : '');
-                pill.textContent = (state.lastDriftMs >= 0 ? '+' : '') + state.lastDriftMs + ' ms';
-            } else {
-                pill.className = 'bg-osd-pill warn';
-                pill.textContent = state.room.state;
-            }
         }
 
         // Host Skip Intro / Recap / Outro floating button
@@ -1629,8 +1805,16 @@ html.bg-viewer-locked [data-action="skip"] {
                 h('button', {
                     type: 'button', class: 'emby-button raised',
                     onclick: () => {
-                        state.lastHardSeekAtMs = 0;
-                        applySyncTick();
+                        const liveMs = computeTargetPositionMs(state.room, clockSync.serverNow());
+                        const settleMs = cfg && typeof cfg.syncSettleDelayMs === 'number' ? cfg.syncSettleDelayMs : SETTLE_DELAY_MS;
+                        state.lastHardSeekAtMs = nowMonoMs();
+                        state.programmaticSeekUntil = nowMonoMs() + 2500;
+                        syncTracker.recordSeek(nowMonoMs(), settleMs);
+                        withProgrammaticGuard('all', () => {
+                            v.playbackRate = 1.0;
+                            v.currentTime = mediaClock.toVideoTimeSec(liveMs, v);
+                            if (state.room.state === 'playing' && v.paused) v.play().catch(() => {});
+                        });
                     },
                 }, icon('sync'), h('span', null, t('resyncNow'))),
             ];

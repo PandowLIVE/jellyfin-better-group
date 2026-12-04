@@ -57,7 +57,17 @@
                     <input is="emby-input" type="number" id="ViewerStallCooldownSeconds" min="15" max="600" step="5" />
                 </div>
                 <div class="inputContainer">
-                    <label class="inputLabel inputLabelUnfocused" for="MaxDriftDirectPlayMs" data-i18n="maxDriftDirect">Max slew drift — Direct Play (ms)</label>
+                    <label class="inputLabel inputLabelUnfocused" for="SyncSettleDelayMs" data-i18n="syncSettleDelay">Sync settle delay after start/seek (ms)</label>
+                    <input is="emby-input" type="number" id="SyncSettleDelayMs" min="0" max="15000" step="500" />
+                    <div class="fieldDescription" data-i18n="syncSettleDelayHelp">Untouched 1.0x playback window after starting, resuming, or seeking before sync adjustments begin.</div>
+                </div>
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="SoftSyncCeilingMs" data-i18n="softSyncCeiling">Max gentle slew drift before seeking (ms)</label>
+                    <input is="emby-input" type="number" id="SoftSyncCeilingMs" min="5000" max="30000" step="1000" />
+                    <div class="fieldDescription" data-i18n="softSyncCeilingHelp">Drift below this threshold is corrected smoothly via gentle speed adjustments (±1%–3.5%) with zero skips.</div>
+                </div>
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="MaxDriftDirectPlayMs" data-i18n="maxDriftDirect">Legacy max slew drift — Direct Play (ms)</label>
                     <input is="emby-input" type="number" id="MaxDriftDirectPlayMs" min="500" max="10000" step="250" />
                 </div>
                 <div class="inputContainer">
@@ -106,7 +116,8 @@
             var textFields = ['PublicBaseUrl'];
             var numFields = [
                 'MaxBarrierWaitSeconds', 'ViewerStallGraceSeconds', 'ViewerStallCooldownSeconds',
-                'HostDisconnectGraceSeconds', 'MaxDriftDirectPlayMs', 'MaxDriftTranscodeMs'
+                'HostDisconnectGraceSeconds', 'MaxDriftDirectPlayMs', 'MaxDriftTranscodeMs',
+                'SyncSettleDelayMs', 'SoftSyncCeilingMs'
             ];
             var boolFields = [
                 'InjectClientScript', 'EnableNavigationEntry', 'ReplaceDefaultSyncPlay',
@@ -130,6 +141,10 @@
                     stallGrace: 'Délai de tolérance en cas de buffering spectateur (secondes)',
                     stallGraceHelp: 'Pause maximale du groupe lorsqu\'un spectateur met en mémoire tampon avant reprise automatique.',
                     stallCooldown: 'Délai minimal entre deux pauses par spectateur (secondes)',
+                    syncSettleDelay: 'Délai de stabilisation avant synchronisation (ms)',
+                    syncSettleDelayHelp: 'Lecture fluide à 1,0x après démarrage, reprise ou saut avant tout ajustement de synchronisation.',
+                    softSyncCeiling: 'Dérive max corrigée en douceur par vitesse avant saut (ms)',
+                    softSyncCeilingHelp: 'En dessous de ce seuil, la synchronisation utilise uniquement un léger ajustement de vitesse (±1 % à ±3,5 %) sans coupure.',
                     maxDriftDirect: 'Dérive max corrigée par vitesse — Direct Play (ms)',
                     maxDriftTranscode: 'Dérive max corrigée par vitesse — Transcode / HLS (ms)',
                     hostBridge: 'Résilience hôte & passerelle TV',
