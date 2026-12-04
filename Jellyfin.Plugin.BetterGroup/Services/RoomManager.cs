@@ -388,9 +388,41 @@ public sealed class RoomManager
             }
             else if (room.CurrentItem is not null)
             {
-                EnterPreparingLocked(room, room.CurrentItem, room.Segments, clamped);
+                EnterPreparingLocked(room, room.CurrentItem, room.Segments, clamped, maxBarrierSecondsOverride: 4);
             }
 
+            snap = ToSnapshot(room);
+        }
+        finally
+        {
+            room.Gate.Release();
+        }
+
+        await BroadcastAndBridgeAsync(room, snap, startItem: false, ct).ConfigureAwait(false);
+        return snap;
+    }
+
+    /// <summary>
+    /// Smoothly re-anchors the live playing timeline to the Host's calibrated media position
+    /// without entering a Preparing barrier (viewers gently slew to match).
+    /// </summary>
+    public async Task<RoomSnapshot?> SyncHostAnchorAsync(string joinCode, Guid callerUserId, double positionMs, CancellationToken ct = default)
+    {
+        var room = RequireRoom(joinCode);
+        RoomSnapshot? snap = null;
+        await room.Gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            EnsureHost(room, callerUserId);
+            if (room.State != RoomState.Playing)
+            {
+                return null;
+            }
+
+            var now = _clock.UtcNowMs;
+            room.AnchorPositionMs = Math.Max(0, positionMs);
+            room.AnchorServerTimeMs = now;
+            room.LastActivityAtMs = now;
             snap = ToSnapshot(room);
         }
         finally
@@ -999,25 +1031,46 @@ public sealed class RoomManager
         }
     }
 
-    private void EnterPreparingLocked(GroupRoom room, MediaQueueItem item, IReadOnlyList<MediaSegmentDto> segs, double positionMs)
+    private void EnterPreparingLocked(
+        GroupRoom room,
+        MediaQueueItem item,
+        IReadOnlyList<MediaSegmentDto> segs,
+        double positionMs,
+        int? maxBarrierSecondsOverride = null)
     {
         var now = _clock.UtcNowMs;
         room.Epoch++;
-        room.State = RoomState.Preparing;
         room.CurrentItem = item;
         room.Segments = segs.ToList();
         room.AnchorPositionMs = positionMs;
         room.AnchorServerTimeMs = now;
-        room.BarrierDeadlineMs = now + (Math.Max(2, Config.MaxBarrierWaitSeconds) * 1000L);
-        room.PauseReason = "Waiting for peers to buffer";
         room.LastActivityAtMs = now;
 
-        foreach (var m in room.Members.Values)
+        var activeMembers = room.Members.Values.Where(m => m.Phase != MemberPhase.DetachedLocal).ToList();
+        if (activeMembers.Count <= 1)
         {
-            if (m.Phase != MemberPhase.DetachedLocal)
+            // Solo host (or no active viewers): never force an artificial Preparing pause.
+            room.State = RoomState.Playing;
+            room.BarrierDeadlineMs = null;
+            room.PauseReason = null;
+            foreach (var m in activeMembers)
             {
-                m.Phase = MemberPhase.Loading;
+                m.Phase = MemberPhase.Playing;
             }
+
+            return;
+        }
+
+        var waitSec = Math.Max(2, maxBarrierSecondsOverride.HasValue
+            ? Math.Min(maxBarrierSecondsOverride.Value, Config.MaxBarrierWaitSeconds)
+            : Config.MaxBarrierWaitSeconds);
+        room.State = RoomState.Preparing;
+        room.BarrierDeadlineMs = now + (waitSec * 1000L);
+        room.PauseReason = "Waiting for peers to buffer";
+
+        foreach (var m in activeMembers)
+        {
+            m.Phase = MemberPhase.Loading;
         }
     }
 

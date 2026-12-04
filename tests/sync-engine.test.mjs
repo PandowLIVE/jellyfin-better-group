@@ -215,3 +215,56 @@ test('Viewer seek/drag attempts and seek hotkeys are blocked and reverted to cal
     assert.equal(isBlockedViewerSeekKey({ key: 'ArrowUp' }), false);
     assert.equal(isBlockedViewerSeekKey({ key: 'ArrowLeft', target: { tagName: 'INPUT' } }), false);
 });
+
+test('Host playback is authoritative: never force-unpaused or snapped back during pause/play/scrub', () => {
+    const sent = [];
+    const ctrl = new ViewerController({
+        isHost: true,
+        onRoomCommand: (type, payload) => sent.push({ type, payload }),
+    });
+
+    assert.equal(ctrl.handleUserPause(30_000).scope, 'room');
+    assert.equal(ctrl.handleUserPlay(30_000).scope, 'room');
+    assert.equal(ctrl.handleUserSeek(95_000, 30_000).allowed, true);
+    assert.deepEqual(sent.map((s) => s.type), ['pause', 'play', 'seek']);
+
+    const playingRoom = {
+        state: 'playing',
+        currentItem: { itemId: 'm1' },
+        anchorPositionMs: 30_000,
+        anchorServerTimeMs: 10_000,
+        playbackSpeed: 1.0,
+    };
+
+    // Host paused locally while awaiting server pause ack -> sync loop MUST NOT unpause Host
+    const hostPaused = chooseSyncAction({
+        room: playingRoom,
+        serverNowMs: 10_200,
+        mediaTimeMs: 30_000,
+        isHost: true,
+        isPaused: true,
+    });
+    assert.equal(hostPaused.action, 'none');
+
+    // Host dragging scrubber -> sync loop MUST NOT snap Host back
+    const hostScrubbing = chooseSyncAction({
+        room: playingRoom,
+        serverNowMs: 12_000,
+        mediaTimeMs: 180_000,
+        isHost: true,
+        isPaused: false,
+        hostScrubbing: true,
+    });
+    assert.equal(hostScrubbing.action, 'none');
+
+    // Host drifted >600ms from server anchor -> re-anchors server to Host instead of seeking Host
+    const hostReanchor = chooseSyncAction({
+        room: playingRoom,
+        serverNowMs: 12_000,
+        mediaTimeMs: 31_000,
+        isHost: true,
+        isPaused: false,
+    });
+    assert.equal(hostReanchor.action, 'reanchorHost');
+    assert.equal(hostReanchor.targetMs, 31_000);
+});

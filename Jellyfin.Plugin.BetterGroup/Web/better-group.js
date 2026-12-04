@@ -156,9 +156,41 @@
             localNowMs = nowMonoMs(),
             detachedLocal = false,
             isPaused = true,
+            isHost = false,
+            hostScrubbing = false,
+            hostGraceActive = false,
         } = opts;
 
         if (!room || !room.currentItem || room.state === 'lobby') {
+            return { action: 'none', driftMs: 0 };
+        }
+
+        if (isHost) {
+            // Host is authoritative: never fight Host's local pause, play, or timeline scrubbing.
+            if (hostScrubbing || hostGraceActive) {
+                return { action: 'none', driftMs: 0 };
+            }
+            if (room.state === 'paused') {
+                return { action: 'none', rate: 1.0, driftMs: 0 };
+            }
+            if (room.state === 'buffering') {
+                return { action: isPaused ? 'none' : 'pause', rate: 1.0, driftMs: 0 };
+            }
+            if (room.state === 'playing') {
+                if (room.anchorServerTimeMs > serverNowMs) {
+                    const waitMs = Math.max(0, room.anchorServerTimeMs - serverNowMs);
+                    return { action: 'scheduleStart', waitMs, targetMs: room.anchorPositionMs, targetVideoSec: toVideoTimeSec(room.anchorPositionMs), rate: 1.0, driftMs: 0 };
+                }
+                if (isPaused) {
+                    return { action: 'none', rate: 1.0, driftMs: 0 };
+                }
+                const targetMs = computeTargetPositionMs(room, serverNowMs);
+                const driftMs = targetMs - mediaTimeMs;
+                if (Math.abs(driftMs) > 600) {
+                    return { action: 'reanchorHost', targetMs: mediaTimeMs, rate: 1.0, driftMs: 0 };
+                }
+                return { action: 'none', rate: 1.0, driftMs: Math.round(driftMs) };
+            }
             return { action: 'none', driftMs: 0 };
         }
 
@@ -305,7 +337,7 @@
     // ------------------------------------------------------------------ browser app
 
     if (window.__betterGroup) return;
-    window.__betterGroup = { version: '1.0.1', core: rootScope.__betterGroupCore };
+    window.__betterGroup = { version: '1.0.2', core: rootScope.__betterGroupCore };
 
     const ROUTE = 'bettergroup';
     const JOIN_STORAGE_KEY = 'bg_join';
@@ -722,6 +754,10 @@ html.bg-viewer-locked [data-action="skip"] {
         programmaticUntil: 0,
         lastValidMediaMs: 0,
         hostSeekDebounce: null,
+        hostScrubbing: false,
+        hostGraceUntil: 0,
+        lastHostAnchorAtMs: 0,
+        pendingCommands: [],
         devices: [],
         lobbyPicks: [],
         publicRooms: [],
@@ -746,26 +782,49 @@ html.bg-viewer-locked [data-action="skip"] {
         },
     });
 
+    function normId(id) {
+        return String(id || '').replace(/-/g, '').toLowerCase();
+    }
+
     function isHost() {
-        return !!(state.room && cfg && state.room.hostUserId === cfg.userId);
+        if (!state.room || !cfg) return false;
+        const hostId = normId(state.room.hostUserId);
+        const myId = normId(cfg.userId || (api() && api().getCurrentUserId && api().getCurrentUserId()));
+        return !!hostId && hostId === myId;
     }
 
     function withProgrammaticGuard(kind, fn) {
         state.programmaticKind = kind;
-        state.programmaticUntil = nowMonoMs() + 450;
+        state.programmaticUntil = nowMonoMs() + 350;
         try {
             return fn();
         } finally {
             setTimeout(() => {
-                if (nowMonoMs() >= state.programmaticUntil - 50) {
+                if (nowMonoMs() >= state.programmaticUntil - 30) {
                     state.programmaticKind = null;
                 }
-            }, 460);
+            }, 360);
         }
     }
 
     function isProgrammatic(kind) {
         return nowMonoMs() <= state.programmaticUntil && (!kind || state.programmaticKind === kind || state.programmaticKind === 'all');
+    }
+
+    function flushPendingCommands() {
+        if (!state.pendingCommands.length) return;
+        const batch = state.pendingCommands.splice(0, state.pendingCommands.length);
+        for (const msg of batch) {
+            if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+                state.ws.send(JSON.stringify(msg));
+            } else if (state.transportMode === 'sse' && state.connectionId) {
+                callApi('BetterGroup/Command', {
+                    method: 'POST',
+                    query: { connectionId: state.connectionId },
+                    body: msg,
+                }).catch(() => {});
+            }
+        }
     }
 
     async function sendCommand(type, payload = {}) {
@@ -785,6 +844,12 @@ html.bg-viewer-locked [data-action="skip"] {
             } catch (e) {
                 toast(e.message, 'err');
             }
+            return;
+        }
+        // Queue critical commands while connecting so Host clicks are never silently dropped
+        if (type !== 'telemetry' && type !== 'hostAnchor') {
+            state.pendingCommands.push(msg);
+            connectRealtime();
         }
     }
 
@@ -826,6 +891,7 @@ html.bg-viewer-locked [data-action="skip"] {
                     if (state.room) {
                         ws.send(JSON.stringify({ type: 'join', code: state.room.joinCode, deviceId: getDeviceId() }));
                     }
+                    flushPendingCommands();
                     renderLobbyIfActive(true);
                 };
                 ws.onmessage = (ev) => {
@@ -857,6 +923,7 @@ html.bg-viewer-locked [data-action="skip"] {
                 const data = JSON.parse(ev.data);
                 handleServerMessage(data);
                 if (state.room) sendCommand('join', { code: state.room.joinCode, deviceId: getDeviceId() });
+                flushPendingCommands();
             });
             es.addEventListener('message', (ev) => {
                 try { handleServerMessage(JSON.parse(ev.data)); } catch (e) { /* ignore */ }
@@ -997,6 +1064,12 @@ html.bg-viewer-locked [data-action="skip"] {
                             body.ItemId
                         );
                     }
+                    // If Host switched to a different Jellyfin item locally while hosting, sync the group to it
+                    if (body && body.ItemId && state.room && isHost() && state.room.state !== 'lobby'
+                        && state.room.currentItem && normId(body.ItemId) !== normId(state.room.currentItem.itemId)
+                        && !/\/Progress(\?|$)/i.test(url)) {
+                        sendCommand('setItem', { itemId: body.ItemId, positionMs: (body.PositionTicks || 0) / 10000 });
+                    }
                 }
             } catch (e) { /* never interfere with Jellyfin fetch */ }
             return origFetch(input, init);
@@ -1022,6 +1095,13 @@ html.bg-viewer-locked [data-action="skip"] {
         v.addEventListener('pause', () => {
             if (!state.room || state.room.state === 'lobby' || isProgrammatic('pause')) return;
             const mediaMs = mediaClock.getMediaTimeMs(v);
+            if (isHost()) {
+                state.hostGraceUntil = nowMonoMs() + 1500;
+                state.room.state = 'paused';
+                state.room.anchorPositionMs = mediaMs;
+                state.room.anchorServerTimeMs = clockSync.serverNow();
+                if (state.scheduledStartTimer) { clearTimeout(state.scheduledStartTimer); state.scheduledStartTimer = null; }
+            }
             const res = viewerCtrl.handleUserPause(mediaMs);
             if (res.detachedLocal) {
                 toast(t('pausedLocally'));
@@ -1031,11 +1111,33 @@ html.bg-viewer-locked [data-action="skip"] {
         v.addEventListener('play', () => {
             if (!state.room || state.room.state === 'lobby' || isProgrammatic('play')) return;
             const mediaMs = mediaClock.getMediaTimeMs(v);
+            if (isHost()) {
+                state.hostGraceUntil = nowMonoMs() + 1500;
+                state.room.state = 'playing';
+                state.room.anchorPositionMs = mediaMs;
+                state.room.anchorServerTimeMs = clockSync.serverNow();
+                v.playbackRate = 1.0;
+            }
             const res = viewerCtrl.handleUserPlay(mediaMs);
             if (res.scope === 'localResync') {
                 applySyncTick();
             }
         });
+
+        const commitHostSeek = () => {
+            if (!state.room || !isHost()) return;
+            state.hostScrubbing = false;
+            state.hostGraceUntil = nowMonoMs() + 1500;
+            const posMs = mediaClock.getMediaTimeMs(v);
+            state.room.anchorPositionMs = posMs;
+            state.room.anchorServerTimeMs = clockSync.serverNow();
+            const seg = findActiveOrLandingSegment(posMs);
+            if (seg) {
+                sendCommand('skipSegment', { endMs: seg.endMs });
+            } else {
+                sendCommand('seek', { positionMs: posMs });
+            }
+        };
 
         v.addEventListener('seeking', () => {
             if (!state.room || state.room.state === 'lobby' || isProgrammatic('seek')) return;
@@ -1045,17 +1147,18 @@ html.bg-viewer-locked [data-action="skip"] {
                 viewerCtrl.handleUserSeek(mediaMs, targetMs || state.lastValidMediaMs);
                 return;
             }
+            state.hostScrubbing = true;
+            state.hostGraceUntil = nowMonoMs() + 1500;
             clearTimeout(state.hostSeekDebounce);
-            state.hostSeekDebounce = setTimeout(() => {
-                if (!state.room || !isHost()) return;
-                const posMs = mediaClock.getMediaTimeMs(v);
-                const seg = findActiveOrLandingSegment(posMs);
-                if (seg) {
-                    sendCommand('skipSegment', { endMs: seg.endMs });
-                } else {
-                    sendCommand('seek', { positionMs: posMs });
-                }
-            }, 300);
+            state.hostSeekDebounce = setTimeout(commitHostSeek, 250);
+        });
+
+        v.addEventListener('seeked', () => {
+            if (!state.room || !isHost() || isProgrammatic('seek')) return;
+            if (state.hostScrubbing) {
+                clearTimeout(state.hostSeekDebounce);
+                state.hostSeekDebounce = setTimeout(commitHostSeek, 120);
+            }
         });
 
         v.addEventListener('canplay', () => {
@@ -1086,7 +1189,7 @@ html.bg-viewer-locked [data-action="skip"] {
                 break;
             }
         }
-        if (v.readyState >= 3 || aheadSec >= 1.2) {
+        if (v.readyState >= 2 || aheadSec >= 1.2) {
             const self = (state.room.members || []).find((m) => m.connectionId === state.connectionId);
             if (!self || self.readyEpoch !== state.room.epoch) {
                 sendCommand('ready', { epoch: state.room.epoch, positionMs: mediaClock.getMediaTimeMs(v) });
@@ -1100,9 +1203,10 @@ html.bg-viewer-locked [data-action="skip"] {
         if (!state.room || !v || state.room.state === 'lobby') return;
 
         if (state.room.state === 'preparing') {
+            if (isHost() && state.hostScrubbing) return;
             const targetSec = mediaClock.toVideoTimeSec(state.room.anchorPositionMs || 0);
             if (!v.paused) withProgrammaticGuard('pause', () => v.pause());
-            if (Math.abs((v.currentTime || 0) - targetSec) > 0.4) {
+            if (!isHost() && Math.abs((v.currentTime || 0) - targetSec) > 0.4) {
                 withProgrammaticGuard('seek', () => { v.currentTime = targetSec; });
             }
             maybeReportReady(v);
@@ -1111,6 +1215,7 @@ html.bg-viewer-locked [data-action="skip"] {
 
         const mediaMs = mediaClock.getMediaTimeMs(v);
         state.lastValidMediaMs = mediaMs;
+        const localNow = nowMonoMs();
         const decision = chooseSyncAction({
             room: state.room,
             serverNowMs: clockSync.serverNow(),
@@ -1121,56 +1226,64 @@ html.bg-viewer-locked [data-action="skip"] {
             bufferedRanges: v.buffered,
             toVideoTimeSec: (ms) => mediaClock.toVideoTimeSec(ms),
             lastHardSeekAtMs: state.lastHardSeekAtMs,
-            localNowMs: nowMonoMs(),
+            localNowMs: localNow,
             detachedLocal: viewerCtrl.detachedLocal,
             isPaused: v.paused,
+            isHost: isHost(),
+            hostScrubbing: state.hostScrubbing,
+            hostGraceActive: localNow < state.hostGraceUntil,
         });
 
         state.lastDriftMs = Math.round(decision.driftMs || 0);
 
+        if (decision.action === 'reanchorHost') {
+            if (localNow - state.lastHostAnchorAtMs >= 3000) {
+                state.lastHostAnchorAtMs = localNow;
+                sendCommand('hostAnchor', { positionMs: mediaMs });
+            }
+            return;
+        }
+
         if (decision.action === 'pause') {
             if (state.scheduledStartTimer) { clearTimeout(state.scheduledStartTimer); state.scheduledStartTimer = null; }
-            withProgrammaticGuard('all', () => {
-                v.playbackRate = 1.0;
-                if (!v.paused) v.pause();
-            });
+            if (v.playbackRate !== 1.0) v.playbackRate = 1.0;
+            if (!v.paused) withProgrammaticGuard('pause', () => v.pause());
             return;
         }
 
         if (decision.action === 'scheduleStart') {
-            withProgrammaticGuard('all', () => {
-                v.playbackRate = 1.0;
-                if (!v.paused) v.pause();
-                if (Math.abs((v.currentTime || 0) - decision.targetVideoSec) > 0.35) {
-                    v.currentTime = decision.targetVideoSec;
-                }
-            });
+            if (v.playbackRate !== 1.0) v.playbackRate = 1.0;
+            if (!v.paused) withProgrammaticGuard('pause', () => v.pause());
+            if (!isHost() && Math.abs((v.currentTime || 0) - decision.targetVideoSec) > 0.35) {
+                withProgrammaticGuard('seek', () => { v.currentTime = decision.targetVideoSec; });
+            }
             if (!state.scheduledStartTimer) {
                 state.scheduledStartTimer = setTimeout(() => {
                     state.scheduledStartTimer = null;
-                    withProgrammaticGuard('play', () => {
-                        v.playbackRate = 1.0;
-                        v.play().catch(() => {});
-                    });
+                    v.playbackRate = 1.0;
+                    if (v.paused) {
+                        withProgrammaticGuard('play', () => { v.play().catch(() => {}); });
+                    }
                 }, Math.max(0, decision.waitMs));
             }
             return;
         }
 
         if (decision.action === 'slew' || decision.action === 'playAndSlew') {
-            withProgrammaticGuard('play', () => {
-                v.preservesPitch = true;
-                v.mozPreservesPitch = true;
-                v.webkitPreservesPitch = true;
-                if (v.playbackRate !== decision.rate) v.playbackRate = decision.rate;
-                if (decision.action === 'playAndSlew' && v.paused) v.play().catch(() => {});
-            });
+            // Setting playbackRate does NOT fire play/pause/seek events — never arm programmatic guard unnecessarily!
+            v.preservesPitch = true;
+            v.mozPreservesPitch = true;
+            v.webkitPreservesPitch = true;
+            if (v.playbackRate !== decision.rate) v.playbackRate = decision.rate;
+            if (decision.action === 'playAndSlew' && v.paused) {
+                withProgrammaticGuard('play', () => { v.play().catch(() => {}); });
+            }
             return;
         }
 
         if (decision.action === 'fastSeek') {
+            v.playbackRate = 1.0;
             withProgrammaticGuard('all', () => {
-                v.playbackRate = 1.0;
                 v.currentTime = decision.targetVideoSec;
                 if (state.room.state === 'playing' && v.paused) v.play().catch(() => {});
             });
@@ -1178,9 +1291,9 @@ html.bg-viewer-locked [data-action="skip"] {
         }
 
         if (decision.action === 'hardSeek' && state.room.currentItem) {
-            state.lastHardSeekAtMs = nowMonoMs();
+            state.lastHardSeekAtMs = localNow;
+            v.playbackRate = 1.0;
             withProgrammaticGuard('seek', () => {
-                v.playbackRate = 1.0;
                 if (mediaClock.playMethod === 'DirectPlay') {
                     v.currentTime = decision.targetVideoSec;
                 } else {
@@ -1212,12 +1325,19 @@ html.bg-viewer-locked [data-action="skip"] {
         document.documentElement.classList.toggle('bg-viewer-locked', lockViewer);
         document.documentElement.classList.toggle('bg-replace-syncplay', !!(cfg && cfg.replaceSyncPlay));
 
+        const osdSelectors = '.osdPositionSlider, .btnRewind, .btnFastForward, .btnPreviousTrack, .btnNextTrack, .skip-button, [data-action="skip"]';
         if (lockViewer) {
-            document.querySelectorAll('.osdPositionSlider, .btnRewind, .btnFastForward, .btnPreviousTrack, .btnNextTrack, .skip-button, [data-action="skip"]')
-                .forEach((el) => {
-                    el.setAttribute('tabindex', '-1');
-                    el.setAttribute('aria-disabled', 'true');
-                });
+            document.querySelectorAll(osdSelectors).forEach((el) => {
+                el.setAttribute('tabindex', '-1');
+                el.setAttribute('aria-disabled', 'true');
+            });
+        } else {
+            document.querySelectorAll(osdSelectors).forEach((el) => {
+                if (el.getAttribute('aria-disabled') === 'true') {
+                    el.removeAttribute('aria-disabled');
+                    if (el.getAttribute('tabindex') === '-1') el.removeAttribute('tabindex');
+                }
+            });
         }
     }
 
@@ -1228,6 +1348,39 @@ html.bg-viewer-locked [data-action="skip"] {
                 e.preventDefault();
                 e.stopImmediatePropagation();
                 toast(t('viewerLockHint'));
+            }
+        }, true);
+
+        // Track Host dragging Jellyfin's native timeline slider so sync loop never snaps back mid-drag
+        window.addEventListener('pointerdown', (e) => {
+            if (!state.room || !isHost()) return;
+            if (e.target && e.target.closest && e.target.closest('.osdPositionSlider, .osdPositionSliderContainer')) {
+                state.hostScrubbing = true;
+                state.hostGraceUntil = nowMonoMs() + 2000;
+            }
+        }, true);
+        window.addEventListener('pointerup', () => {
+            if (state.hostScrubbing && state.room && isHost()) {
+                state.hostGraceUntil = nowMonoMs() + 1500;
+                setTimeout(() => { state.hostScrubbing = false; }, 200);
+            }
+        }, true);
+
+        // Intercept Host Next/Previous Episode clicks in Jellyfin's native VideoOSD so the group switches together
+        window.addEventListener('click', (e) => {
+            if (!state.room || state.room.state === 'lobby' || !isHost() || !currentVideo()) return;
+            const nextBtn = e.target && e.target.closest ? e.target.closest('.btnNextTrack') : null;
+            if (nextBtn && state.room.queue && state.room.queueIndex + 1 < state.room.queue.length) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                sendCommand('nextEpisode');
+                return;
+            }
+            const prevBtn = e.target && e.target.closest ? e.target.closest('.btnPreviousTrack') : null;
+            if (prevBtn && state.room.queue && state.room.queueIndex > 0) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                sendCommand('prevEpisode');
             }
         }, true);
 

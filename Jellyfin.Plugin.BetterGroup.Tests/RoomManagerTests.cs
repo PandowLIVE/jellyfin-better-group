@@ -313,4 +313,49 @@ public sealed class RoomManagerTests
         var keptPlugins = JsonNode.Parse(kept!)!["plugins"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
         Assert.Contains("syncPlay/plugin", keptPlugins);
     }
+
+    [Fact]
+    public async Task SoloHost_StartAndSeekSkipPreparingBarrierImmediately()
+    {
+        var (mgr, _, catalog, _) = CreateHarness();
+        var hostId = Guid.NewGuid();
+        var itemId = Guid.NewGuid();
+        catalog.Items[itemId] = new MediaQueueItem(itemId, "Solo Film", null, null, null, 5_000_000_000, null, null);
+
+        var room = await mgr.CreateRoomAsync(hostId, "Host", itemId, null, true);
+        await mgr.JoinRoomAsync(room.JoinCode, "c-host", hostId, "Host", "d1");
+
+        var started = await mgr.StartAsync(room.JoinCode, hostId, 0);
+        Assert.Equal("playing", started.State);
+
+        var sought = await mgr.SeekAsync(room.JoinCode, hostId, 120_000);
+        Assert.Equal("playing", sought.State);
+        Assert.Equal(120_000, sought.AnchorPositionMs);
+    }
+
+    [Fact]
+    public async Task HostAnchor_UpdatesLiveTimelineWithoutPreparingAndBlocksViewers()
+    {
+        var (mgr, clock, catalog, _) = CreateHarness();
+        var hostId = Guid.NewGuid();
+        var viewerId = Guid.NewGuid();
+        var itemId = Guid.NewGuid();
+        catalog.Items[itemId] = new MediaQueueItem(itemId, "Film", null, null, null, 5_000_000_000, null, null);
+
+        var room = await mgr.CreateRoomAsync(hostId, "Host", itemId, null, true);
+        await mgr.JoinRoomAsync(room.JoinCode, "c-host", hostId, "Host", "d1");
+        await mgr.JoinRoomAsync(room.JoinCode, "c-view", viewerId, "Viewer", "d2");
+        var prep = await mgr.StartAsync(room.JoinCode, hostId, 0);
+        await mgr.ReportMemberReadyAsync(room.JoinCode, "c-host", prep.Epoch, 0);
+        await mgr.ReportMemberReadyAsync(room.JoinCode, "c-view", prep.Epoch, 0);
+
+        clock.Advance(10_000);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => mgr.SyncHostAnchorAsync(room.JoinCode, viewerId, 8_000));
+
+        var anchored = await mgr.SyncHostAnchorAsync(room.JoinCode, hostId, 8_500);
+        Assert.NotNull(anchored);
+        Assert.Equal("playing", anchored!.State);
+        Assert.Equal(8_500, anchored.AnchorPositionMs);
+        Assert.Equal(clock.UtcNowMs, anchored.AnchorServerTimeMs);
+    }
 }

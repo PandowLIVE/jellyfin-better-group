@@ -576,6 +576,12 @@ public sealed class BetterGroupController : ControllerBase
                 await _rooms.SeekAsync(code, entry.UserId, posMs, ct).ConfigureAwait(false);
                 return null;
             }
+            case "hostAnchor":
+            {
+                var posMs = root.GetProperty("positionMs").GetDouble();
+                await _rooms.SyncHostAnchorAsync(code, entry.UserId, posMs, ct).ConfigureAwait(false);
+                return null;
+            }
             case "skipSegment":
             {
                 var endMs = root.GetProperty("endMs").GetDouble();
