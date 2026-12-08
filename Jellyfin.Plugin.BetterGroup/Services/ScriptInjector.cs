@@ -28,8 +28,9 @@ public class TransformPayload
 /// </summary>
 public sealed class ScriptInjector : IHostedService
 {
-    // Relative to /web/index.html, so it works with any configured base URL.
-    private const string ScriptTag = "<script plugin=\"BetterGroup\" defer src=\"../BetterGroup/client.js\"></script>";
+    private static readonly string PluginVersion = typeof(ScriptInjector).Assembly.GetName().Version?.ToString() ?? "1";
+    // Relative to /web/index.html, so it works with any configured base URL and busts CDN caches on upgrade.
+    private static readonly string ScriptTag = $"<script plugin=\"BetterGroup\" defer src=\"../BetterGroup/client.js?v={PluginVersion}\"></script>";
     private static readonly Regex ExistingTag = new("<script plugin=\"BetterGroup\"[^>]*></script>", RegexOptions.Compiled);
     private static readonly Guid TransformationId = Guid.Parse("6c9a2e45-3d18-4e92-b571-8f2a4c6019d3");
 

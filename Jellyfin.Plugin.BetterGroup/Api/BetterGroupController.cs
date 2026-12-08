@@ -68,7 +68,7 @@ public sealed class BetterGroupController : ControllerBase
             return NotFound();
         }
 
-        Response.Headers.CacheControl = "no-cache";
+        Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
         return File(stream, "application/javascript; charset=utf-8");
     }
 
