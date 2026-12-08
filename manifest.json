@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.2.0.0",
+        "changelog": "See https://github.com/PandowLIVE/jellyfin-better-group/releases/tag/v1.2.0",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://github.com/PandowLIVE/jellyfin-better-group/releases/download/v1.2.0/better-group_1.2.0.0.zip",
+        "checksum": "19a6be00a3da6e641d20e66c69ee480c",
+        "timestamp": "2026-12-08T23:20:17Z"
+      },
+      {
         "version": "1.1.1.0",
         "changelog": "See https://github.com/PandowLIVE/jellyfin-better-group/releases/tag/v1.1.1",
         "targetAbi": "10.11.0.0",
