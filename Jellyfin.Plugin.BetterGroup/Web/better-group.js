@@ -492,7 +492,7 @@
     // ------------------------------------------------------------------ browser app
 
     if (window.__betterGroup) return;
-    window.__betterGroup = { version: '1.0.4', core: rootScope.__betterGroupCore };
+    window.__betterGroup = { version: '1.1.0', core: rootScope.__betterGroupCore };
 
     const ROUTE = 'bettergroup';
     const JOIN_STORAGE_KEY = 'bg_join';
@@ -550,6 +550,15 @@
             statusSse: 'Connected (SSE)',
             statusWs: 'Connected',
             continueWatching: 'From Continue Watching & Latest',
+            startPartySection: 'Start a Watch Party',
+            searchLibraryPlaceholder: 'Search movies, series or episodes…',
+            searchingLibrary: 'Searching library…',
+            noSearchResults: 'No matching titles found in your library.',
+            roomNotFound: 'Room “{code}” not found or ended.',
+            enterRoomCode: 'Enter a room code.',
+            refreshRooms: 'Refresh',
+            loadingEpisode: 'Finding playable episode…',
+            noPlayableEpisode: 'No playable episode found for this series.',
             joinAction: 'Join',
             playNow: 'Play now',
             remove: 'Remove',
@@ -604,6 +613,15 @@
             statusSse: 'Connecté (SSE)',
             statusWs: 'Connecté',
             continueWatching: 'Reprendre la lecture & Nouveautés',
+            startPartySection: 'Lancer une Watch Party',
+            searchLibraryPlaceholder: 'Rechercher un film, une série ou un épisode…',
+            searchingLibrary: 'Recherche dans la bibliothèque…',
+            noSearchResults: 'Aucun titre correspondant dans votre bibliothèque.',
+            roomNotFound: 'Salon « {code} » introuvable ou terminé.',
+            enterRoomCode: 'Saisissez un code de salon.',
+            refreshRooms: 'Actualiser',
+            loadingEpisode: 'Recherche d\'un épisode…',
+            noPlayableEpisode: 'Aucun épisode disponible pour cette série.',
             joinAction: 'Rejoindre',
             playNow: 'Lire maintenant',
             remove: 'Retirer',
@@ -694,58 +712,81 @@ html.bg-viewer-locked [data-action="skip"] {
 
 .bg-hud-panel {
     position: fixed; right: 1.25em; bottom: 5.5em; z-index: 2147483000;
-    width: min(370px, 92vw); max-height: 75vh; overflow-y: auto;
-    background: rgba(18, 20, 26, .94); backdrop-filter: blur(14px); color: #fff;
-    border: 1px solid rgba(255,255,255,.14); border-radius: .75em; padding: 1em;
-    box-shadow: 0 12px 36px rgba(0,0,0,.55); font-size: .92em;
+    width: min(380px, 92vw); max-height: 75vh; overflow-y: auto;
+    background: var(--atv-glass-regular-bg, rgba(28, 28, 34, .88));
+    backdrop-filter: var(--atv-glass-regular-blur, blur(22px));
+    -webkit-backdrop-filter: var(--atv-glass-regular-blur, blur(22px));
+    color: var(--atv-label, #F5F5F7);
+    border: 1px solid var(--atv-glass-border, rgba(255,255,255,.16));
+    border-radius: var(--atv-r-xl, 22px); padding: 1.1em;
+    box-shadow: var(--atv-shadow-sheet, 0 18px 48px rgba(0,0,0,.65)); font-size: .92em;
 }
-.bg-hud-head { display: flex; align-items: center; justify-content: space-between; gap: .5em; margin-bottom: .75em; }
-.bg-hud-title { font-weight: 700; font-size: 1.05em; display: flex; align-items: center; gap: .4em; }
-.bg-hud-code { font-family: monospace; background: rgba(255,255,255,.12); padding: .15em .45em; border-radius: .3em; letter-spacing: .08em; }
-.bg-hud-actions { display: flex; flex-wrap: wrap; gap: .45em; margin: .7em 0; }
-.bg-hud-peers { display: flex; flex-direction: column; gap: .35em; margin-top: .5em; }
-.bg-hud-peer { display: flex; align-items: center; justify-content: space-between; gap: .5em; padding: .35em .55em; border-radius: .4em; background: rgba(255,255,255,.06); font-size: .88em; }
+.bg-hud-head { display: flex; align-items: center; justify-content: space-between; gap: .5em; margin-bottom: .5em; }
+.bg-hud-title { font-weight: 700; font-size: 1.05em; display: flex; align-items: center; gap: .45em; }
+.bg-hud-meta { color: var(--atv-label-secondary, #AEAEB2); font-size: .86em; margin-bottom: .35em; }
+.bg-hud-code { font-family: var(--atv-font-mono, monospace); background: rgba(255,255,255,.12); padding: .18em .5em; border-radius: var(--atv-r-xs, 8px); letter-spacing: .08em; font-weight: 600; }
+.bg-hud-actions { display: flex; flex-wrap: wrap; gap: .45em; margin: .75em 0; }
+.bg-hud-peers { display: flex; flex-direction: column; gap: .4em; margin-top: .5em; }
+.bg-hud-peer { display: flex; align-items: center; justify-content: space-between; gap: .5em; padding: .45em .65em; border-radius: var(--atv-r-sm, 10px); background: rgba(255,255,255,.07); font-size: .88em; }
+.bg-peer-name { display: inline-flex; align-items: center; gap: .35em; font-weight: 600; min-width: 0; }
+.bg-peer-name .material-icons { font-size: 1em; color: var(--atv-amber, #FF9F0A); }
+.bg-peer-meta { color: var(--atv-label-secondary, #AEAEB2); font-size: .82em; margin-top: .15em; }
 
 .bg-float-btn {
     position: fixed; right: 1.5em; bottom: 7.5em; z-index: 2147482900;
     display: inline-flex; align-items: center; gap: .45em; padding: .75em 1.2em;
-    border: 1px solid rgba(255,255,255,.25); border-radius: 999px;
-    background: rgba(0, 164, 220, .92); color: #fff; font-weight: 700; cursor: pointer;
-    box-shadow: 0 8px 24px rgba(0,0,0,.45);
+    border: 1px solid var(--atv-glass-border, rgba(255,255,255,.22)); border-radius: 999px;
+    background: var(--atv-glass-regular-bg, rgba(28, 28, 34, .88)); color: var(--atv-label, #F5F5F7); font-weight: 700; cursor: pointer;
+    box-shadow: var(--atv-shadow-sheet, 0 8px 24px rgba(0,0,0,.45));
 }
-.bg-float-btn.local { left: 50%; right: auto; transform: translateX(-50%); bottom: 6.5em; background: rgba(26, 115, 232, .94); }
+.bg-float-btn.local { left: 50%; right: auto; transform: translateX(-50%); bottom: 6.5em; background: var(--atv-cta-bg, #F5F5F7); color: var(--atv-cta-fg, #0B0B0D); }
 
-.bg-page { max-width: 1120px; margin: 0 auto; padding: 1em 1.5em 4em; }
-.bg-hero { position: relative; border-radius: .65em; overflow: hidden; background: #181a20 center/cover no-repeat; margin-bottom: 1.5em; border: 1px solid rgba(255,255,255,.1); }
-.bg-hero::after { content: ''; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(16,18,24,.35), rgba(16,18,24,.94)); }
+.bg-page { max-width: 1180px; margin: 0 auto; padding: 1em 1.5em 4em; }
+.bg-hero { position: relative; border-radius: var(--atv-r-xl, 24px); overflow: hidden; background: var(--atv-surface-1, #16161A) center/cover no-repeat; margin-bottom: 1.5em; border: 1px solid var(--atv-hairline, rgba(255,255,255,.14)); }
+.bg-hero::after { content: ''; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(11,11,13,.28), rgba(11,11,13,.92)); }
 .bg-hero-inner { position: relative; z-index: 1; display: flex; gap: 1.4em; align-items: flex-end; padding: 2em 1.5em 1.5em; color: #fff; flex-wrap: wrap; }
-.bg-hero-poster { width: 120px; height: 180px; border-radius: .4em; background: #262933 center/cover no-repeat; flex: 0 0 auto; box-shadow: 0 6px 20px rgba(0,0,0,.5); }
+.bg-hero-poster { width: 120px; height: 180px; border-radius: var(--atv-r-md, 14px); background: var(--atv-surface-2, #222228) center/cover no-repeat; flex: 0 0 auto; box-shadow: 0 12px 32px rgba(0,0,0,.55); }
 .bg-hero-meta { flex: 1 1 260px; min-width: 0; }
 .bg-hero-meta h2 { margin: 0 0 .25em; font-size: 1.65em; }
-.bg-sub { opacity: .82; margin-bottom: .9em; }
+.bg-hero-badges { display: flex; gap: .5em; align-items: center; margin-bottom: .45em; flex-wrap: wrap; }
+.bg-sub { color: var(--atv-label-secondary, #AEAEB2); margin-bottom: .9em; }
 .bg-btn-row { display: flex; flex-wrap: wrap; gap: .55em; align-items: center; }
 .bg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1.25em; }
-.bg-card { background: rgba(128,128,128,.1); border: 1px solid rgba(128,128,128,.18); border-radius: .55em; padding: 1.1em; }
-.bg-card h3 { margin: 0 0 .75em; font-size: 1.08em; }
-.bg-row { display: flex; align-items: center; justify-content: space-between; gap: .6em; padding: .5em .65em; border-radius: .38em; background: rgba(128,128,128,.1); margin-bottom: .45em; }
-.bg-badge { font-size: .78em; padding: .15em .5em; border-radius: 999px; background: rgba(0,164,220,.22); color: #74d4ff; font-weight: 600; }
-.bg-badge.ok { background: rgba(46,204,113,.2); color: #7ef2ad; }
-.bg-badge.warn { background: rgba(241,196,15,.2); color: #f9dc6d; }
-.bg-badge.host { background: rgba(230,126,34,.25); color: #ffb978; }
+.bg-card { background: var(--atv-surface-1, #16161A); border: 1px solid var(--atv-separator, rgba(255,255,255,.1)); border-radius: var(--atv-r-lg, 20px); padding: 1.25em 1.4em; margin-bottom: 1.15em; }
+.bg-card h2, .bg-card h3 { margin: 0 0 .75em; }
+.bg-section-head { display: flex; align-items: center; justify-content: space-between; gap: .75em; margin-bottom: .85em; }
+.bg-section-head h3 { margin: 0; }
+.bg-refresh-btn { border-radius: 999px; color: var(--atv-label-secondary, #AEAEB2); }
+.bg-row { display: flex; align-items: center; justify-content: space-between; gap: .75em; padding: .65em .85em; border-radius: var(--atv-r-md, 14px); background: var(--atv-surface-2, #222228); margin-bottom: .5em; border: 1px solid rgba(255,255,255,.06); }
+.bg-row-active { border-color: var(--atv-accent, #0A84FF) !important; background: rgba(10, 132, 255, 0.12) !important; }
+.bg-row-main { min-width: 0; flex: 1 1 auto; }
+.bg-row-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bg-row-meta { color: var(--atv-label-secondary, #AEAEB2); font-size: .84em; margin-top: .18em; }
+.bg-row-actions { display: flex; gap: .4em; flex: 0 0 auto; align-items: center; }
+.bg-empty { color: var(--atv-label-secondary, #AEAEB2); font-size: .94em; padding: .35em 0; }
+.bg-device-select { padding: .5em .85em; border-radius: var(--atv-r-sm, 10px); background: var(--atv-surface-3, #2C2C34); color: inherit; border: 1px solid var(--atv-hairline, rgba(255,255,255,.16)); max-width: 100%; }
+.bg-badge { display: inline-flex; align-items: center; gap: .25em; font-size: .78em; padding: .2em .55em; border-radius: 999px; background: rgba(10,132,255,.2); color: #82C4FF; font-weight: 600; }
+.bg-badge .material-icons { font-size: 1em; }
+.bg-badge.ok { background: rgba(48,209,88,.18); color: #87F5A3; }
+.bg-badge.warn { background: rgba(255,159,10,.2); color: #FFD07B; }
+.bg-badge.host { background: rgba(255,255,255,.14); color: var(--atv-label, #F5F5F7); }
 .bg-toast {
     position: fixed; left: 50%; bottom: calc(2em + env(safe-area-inset-bottom, 0px));
     z-index: 2147483500; transform: translateX(-50%); max-width: 90vw;
-    padding: .75em 1.25em; border-radius: .35em; background: #262a33; color: #fff;
+    padding: .75em 1.25em; border-radius: 999px; background: var(--atv-glass-regular-bg, #262a33); color: #fff;
+    border: 1px solid var(--atv-glass-border, rgba(255,255,255,.16));
     box-shadow: 0 .35em 1.2em rgba(0,0,0,.45);
 }
-.bg-toast.err { background: #a12222; }
-.bg-join-bar { display: flex; flex-wrap: wrap; gap: .6em; align-items: center; margin-bottom: 1em; }
+.bg-toast.err { background: rgba(140, 26, 22, .94); }
+.bg-join-bar { display: flex; flex-wrap: wrap; gap: .65em; align-items: center; }
 .bg-join-bar input { flex: 1 1 220px; min-width: 0; }
-.bg-media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: .85em; margin-top: .75em; }
-.bg-pick-card { cursor: pointer; border-radius: .4em; overflow: hidden; background: rgba(128,128,128,.12); border: 1px solid rgba(128,128,128,.18); transition: transform .15s; text-align: left; padding: 0; color: inherit; }
-.bg-pick-card:hover, .bg-pick-card:focus-visible { transform: translateY(-2px); outline: 2px solid #00a4dc; }
-.bg-pick-img { width: 100%; aspect-ratio: 2/3; background: #222 center/cover no-repeat; }
-.bg-pick-title { padding: .45em .55em; font-size: .88em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bg-search-bar { margin-bottom: .9em; }
+.bg-search-input { width: 100%; box-sizing: border-box; }
+.bg-media-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: .95em; margin-top: .75em; }
+.bg-pick-card { cursor: pointer; border-radius: var(--atv-r-md, 14px); overflow: hidden; background: var(--atv-surface-2, #222228); border: 1px solid rgba(255,255,255,.08); transition: transform .18s; text-align: left; padding: 0; color: inherit; }
+.bg-pick-card:hover, .bg-pick-card:focus-visible { transform: scale(1.03); outline: 2px solid var(--atv-accent, #0A84FF); }
+.bg-pick-img { width: 100%; aspect-ratio: 2/3; background: var(--atv-surface-3, #2C2C34) center/cover no-repeat; }
+.bg-pick-title { padding: .55em .65em; font-size: .88em; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 @media (max-width: 600px) {
     .bg-page { padding: .75em .85em 4em; }
@@ -912,6 +953,10 @@ html.bg-viewer-locked [data-action="skip"] {
         pendingCommands: [],
         devices: [],
         lobbyPicks: [],
+        searchQuery: '',
+        searchResults: null,
+        searchLoading: false,
+        lobbyPollTimer: null,
         publicRooms: [],
         lastUiSig: '',
     };
@@ -1029,8 +1074,9 @@ html.bg-viewer-locked [data-action="skip"] {
         }
 
         const ticket = ticketRes.ticket;
+        const token = api() && typeof api().accessToken === 'function' ? api().accessToken() : '';
         if (state.wsFailures < 2 && typeof WebSocket !== 'undefined') {
-            const wsUrl = api().getUrl('BetterGroup/ws', { ticket }).replace(/^http/i, 'ws');
+            const wsUrl = api().getUrl('BetterGroup/ws', token ? { ticket, api_key: token } : { ticket }).replace(/^http/i, 'ws');
             try {
                 const ws = new WebSocket(wsUrl);
                 state.ws = ws;
@@ -1606,6 +1652,14 @@ html.bg-viewer-locked [data-action="skip"] {
             btn.setAttribute('href', '#/' + ROUTE);
             btn.setAttribute('aria-label', t('watchParty'));
             btn.setAttribute('title', t('watchParty'));
+            btn.addEventListener('click', (e) => {
+                if (currentVideo() && state.room) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    state.hudOpen = !state.hudOpen;
+                    renderVideoOverlays();
+                }
+            });
             const svg = btn.querySelector('svg');
             if (svg) {
                 svg.setAttribute('viewBox', '0 0 24 24');
@@ -1689,12 +1743,38 @@ html.bg-viewer-locked [data-action="skip"] {
         }
     }
 
-    async function createPartyForItem(itemId) {
+    async function resolvePlayableItemId(itemId, itemType) {
+        if (itemType !== 'Series') return itemId;
+        const client = api();
+        const uid = client.getCurrentUserId();
+        try {
+            const nextUp = await client.getJSON(client.getUrl('Shows/NextUp', { UserId: uid, SeriesId: itemId, Limit: 1 }));
+            const nextItem = nextUp && nextUp.Items && nextUp.Items[0];
+            if (nextItem && nextItem.Id) return nextItem.Id;
+        } catch (e) { /* fall back to episodes */ }
+        try {
+            const eps = await client.getJSON(client.getUrl('Shows/' + itemId + '/Episodes', { UserId: uid, Limit: 1 }));
+            const ep = eps && eps.Items && eps.Items[0];
+            if (ep && ep.Id) return ep.Id;
+        } catch (e) { /* ignore */ }
+        return null;
+    }
+
+    async function createPartyForItem(itemId, itemType) {
         unlockMediaAudio();
         try {
+            let targetId = itemId;
+            if (itemType === 'Series') {
+                toast(t('loadingEpisode'));
+                targetId = await resolvePlayableItemId(itemId, itemType);
+                if (!targetId) {
+                    toast(t('noPlayableEpisode'), 'err');
+                    return;
+                }
+            }
             const room = await callApi('BetterGroup/Rooms', {
                 method: 'POST',
-                body: { itemId, isPublic: true },
+                body: { itemId: targetId, isPublic: true },
             });
             state.room = room;
             await connectRealtime();
@@ -1819,11 +1899,19 @@ html.bg-viewer-locked [data-action="skip"] {
                 }, icon('sync'), h('span', null, t('resyncNow'))),
             ];
 
-        const panel = h('div', { class: 'bg-hud-panel' },
+        const humanPhase = (m) => {
+            if (m.phase === 'detachedLocal') return t('pausedLocally');
+            if (m.phase === 'slewing') return `${t('syncSlewing')} · ${Math.round(m.driftMs || 0)}ms`;
+            if (m.phase === 'buffering') return t('syncBuffering');
+            if (m.phase === 'preparing') return t('syncPreparing');
+            return `${t('syncOk')} · ${Math.round(m.driftMs || 0)}ms`;
+        };
+
+        const panel = h('div', { class: 'bg-hud-panel', role: 'dialog', 'aria-label': t('watchParty') },
             h('div', { class: 'bg-hud-head' },
                 h('div', { class: 'bg-hud-title' }, icon('groups'), h('span', null, t('watchParty')), h('span', { class: 'bg-hud-code' }, state.room.joinCode)),
-                h('button', { type: 'button', class: 'paper-icon-button-light', onclick: () => { state.hudOpen = false; renderVideoOverlays(); } }, icon('close'))),
-            h('div', { style: 'opacity:.8;font-size:.86em;' },
+                h('button', { type: 'button', class: 'paper-icon-button-light', 'aria-label': 'Close', onclick: () => { state.hudOpen = false; renderVideoOverlays(); } }, icon('close'))),
+            h('div', { class: 'bg-hud-meta' },
                 `${state.room.currentItem.title} · ${fmtMs(mediaClock.getMediaTimeMs(v))} · ${mediaClock.playMethod}`),
             h('div', { class: 'bg-hud-actions' },
                 ...hostControls,
@@ -1842,9 +1930,8 @@ html.bg-viewer-locked [data-action="skip"] {
                 }, icon('logout'), h('span', null, t('leaveParty')))),
             h('div', { class: 'bg-hud-peers' },
                 ...(state.room.members || []).map((m) => h('div', { class: 'bg-hud-peer' },
-                    h('span', null, (m.isHost ? '👑 ' : '') + m.username + (m.playMethod !== 'DirectPlay' ? ' · ' + m.playMethod : '')),
-                    h('span', { class: 'bg-badge ' + (m.phase === 'detachedLocal' ? 'warn' : 'ok') },
-                        m.phase === 'detachedLocal' ? t('pausedLocally') : `${Math.round(m.driftMs || 0)}ms · ${m.rttMs || 0}ms`)))));
+                    h('span', { class: 'bg-peer-name' }, m.isHost ? icon('star') : null, h('span', null, m.username + (m.playMethod !== 'DirectPlay' ? ' · ' + m.playMethod : ''))),
+                    h('span', { class: 'bg-badge ' + (m.phase === 'detachedLocal' ? 'warn' : 'ok') }, humanPhase(m))))));
 
         if (existingHud) existingHud.replaceWith(panel);
         else osdHost.append(panel);
@@ -1878,15 +1965,74 @@ html.bg-viewer-locked [data-action="skip"] {
         } catch (e) { /* ignore */ }
     }
 
+    let lobbySearchTimer = null;
+
+    async function searchLibraryForParty(query) {
+        const q = (query || '').trim();
+        state.searchQuery = q;
+        if (!q) {
+            state.searchResults = null;
+            state.searchLoading = false;
+            renderLobbyIfActive(true);
+            return;
+        }
+        state.searchLoading = true;
+        renderLobbyIfActive(true);
+        try {
+            const client = api();
+            const res = await client.getJSON(client.getUrl('Users/' + client.getCurrentUserId() + '/Items', {
+                SearchTerm: q,
+                IncludeItemTypes: 'Movie,Series,Episode',
+                Recursive: true,
+                Limit: 12,
+                Fields: 'PrimaryImageAspectRatio',
+            }));
+            if (state.searchQuery !== q) return;
+            state.searchResults = (res && res.Items) || [];
+        } catch (e) {
+            if (state.searchQuery === q) state.searchResults = [];
+        } finally {
+            if (state.searchQuery === q) {
+                state.searchLoading = false;
+                renderLobbyIfActive(true);
+            }
+        }
+    }
+
+    function ensureLobbyPolling(active) {
+        if (!active) {
+            if (state.lobbyPollTimer) {
+                clearInterval(state.lobbyPollTimer);
+                state.lobbyPollTimer = null;
+            }
+            return;
+        }
+        if (!state.lobbyPollTimer) {
+            state.lobbyPollTimer = setInterval(() => {
+                if (document.visibilityState === 'visible' && route().path === ROUTE) {
+                    refreshLobbyData();
+                }
+            }, 8000);
+        }
+    }
+
     function renderLobbyIfActive(force) {
         const r = route();
-        if (r.path !== ROUTE) return;
+        if (r.path !== ROUTE) {
+            ensureLobbyPolling(false);
+            document.querySelectorAll('.bg-page').forEach((n) => n.classList.add('hide'));
+            return;
+        }
+        ensureLobbyPolling(true);
         const page = activePage();
         if (!page) return;
 
-        // Take over jellyfin-web's unknown-route page cleanly
+        // Take over jellyfin-web's unknown-route page cleanly, unhiding .bg-page if hidden by another plugin
         [...page.children].forEach((c) => {
-            if (!c.classList.contains('bg-page')) {
+            if (c.classList.contains('bg-page')) {
+                c.classList.remove('hide');
+                delete c.dataset.sbHidden;
+            } else {
                 c.classList.add('hide');
             }
         });
@@ -1897,13 +2043,18 @@ html.bg-viewer-locked [data-action="skip"] {
             page.append(root);
             refreshLobbyData();
         }
+        root.classList.remove('hide');
+        delete root.dataset.sbHidden;
 
         const sig = JSON.stringify({
             room: state.room,
             transport: state.transportMode,
             devices: state.devices,
-            rooms: state.publicRooms.length,
+            rooms: state.publicRooms,
             picks: state.lobbyPicks.length,
+            searchQ: state.searchQuery,
+            searchLoading: state.searchLoading,
+            searchCount: state.searchResults ? state.searchResults.length : -1,
         });
         if (!force && sig === state.lastUiSig) return;
         state.lastUiSig = sig;
@@ -1916,54 +2067,116 @@ html.bg-viewer-locked [data-action="skip"] {
             const codeInput = h('input', {
                 is: 'emby-input',
                 type: 'text',
-                class: 'emby-input',
+                class: 'emby-input bg-code-input',
                 placeholder: t('joinCodePlaceholder'),
                 maxlength: 12,
-                style: 'padding:.65em .9em;border-radius:.35em;background:rgba(128,128,128,.16);color:inherit;border:1px solid rgba(128,128,128,.3);',
+                'aria-label': t('joinParty'),
             });
-            const joinByCode = async () => {
-                const code = codeInput.value.trim().toUpperCase();
-                if (!code) return;
-                unlockMediaAudio();
-                await connectRealtime();
-                await sendCommand('join', { code, deviceId: getDeviceId() });
+            const joinBtn = h('button', {
+                type: 'button',
+                class: 'emby-button raised button-submit',
+            }, icon('login'), h('span', null, t('joinParty')));
+
+            const joinByCode = async (rawCode) => {
+                const code = (rawCode != null ? rawCode : codeInput.value).trim().toUpperCase();
+                if (!code) {
+                    toast(t('enterRoomCode'), 'err');
+                    return;
+                }
+                joinBtn.disabled = true;
+                try {
+                    await callApi('BetterGroup/Rooms/' + encodeURIComponent(code));
+                    unlockMediaAudio();
+                    await connectRealtime();
+                    await sendCommand('join', { code, deviceId: getDeviceId() });
+                } catch (e) {
+                    toast(e && e.status === 404 ? t('roomNotFound', { code }) : (e.message || t('roomNotFound', { code })), 'err');
+                } finally {
+                    joinBtn.disabled = false;
+                }
             };
+            joinBtn.onclick = () => joinByCode();
+            codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); joinByCode(); } });
+
+            const searchInput = h('input', {
+                type: 'search',
+                class: 'emby-input bg-search-input',
+                placeholder: t('searchLibraryPlaceholder'),
+                value: state.searchQuery || '',
+                'aria-label': t('searchLibraryPlaceholder'),
+            });
+            searchInput.addEventListener('input', () => {
+                clearTimeout(lobbySearchTimer);
+                const val = searchInput.value;
+                lobbySearchTimer = setTimeout(() => searchLibraryForParty(val), 320);
+            });
+            searchInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    clearTimeout(lobbySearchTimer);
+                    searchLibraryForParty(searchInput.value);
+                }
+            });
+
+            const activeSearch = !!(state.searchQuery && state.searchQuery.trim());
+            const itemsToShow = activeSearch ? (state.searchResults || []) : state.lobbyPicks;
+            const pickEmptyText = activeSearch
+                ? (state.searchLoading ? t('searchingLibrary') : t('noSearchResults'))
+                : t('pickMediaEmpty');
+
+            const isTv = document.documentElement.classList.contains('layout-tv');
+            const pickCards = itemsToShow.map((item) => h('button', {
+                type: 'button',
+                class: 'bg-pick-card' + (isTv ? ' show-focus' : ''),
+                onclick: () => createPartyForItem(item.Id, item.Type),
+            },
+            h('div', {
+                class: 'bg-pick-img',
+                style: 'background-image:url("' + itemImageUrl(item.SeriesId || item.Id, 'Primary') + '")',
+            }),
+            h('div', { class: 'bg-pick-title' }, item.SeriesName ? `${item.SeriesName} · ${item.Name}` : item.Name)));
+
+            const prevFocusSearch = document.activeElement && document.activeElement.classList.contains('bg-search-input');
 
             root.replaceChildren(
-                h('div', { class: 'bg-card', style: 'margin-bottom:1.25em;' },
-                    h('h2', { style: 'margin-top:0;' }, t('watchParty')),
-                    h('div', { class: 'bg-join-bar' },
-                        codeInput,
-                        h('button', { type: 'button', class: 'emby-button raised button-submit', onclick: joinByCode }, icon('login'), h('span', null, t('joinParty'))))),
-                h('div', { class: 'bg-card', style: 'margin-bottom:1.25em;' },
-                    h('h3', null, t('publicRooms')),
+                h('div', { class: 'bg-card' },
+                    h('h2', null, t('watchParty')),
+                    h('div', { class: 'bg-join-bar' }, codeInput, joinBtn)),
+                h('div', { class: 'bg-card' },
+                    h('div', { class: 'bg-section-head' },
+                        h('h3', null, t('publicRooms')),
+                        h('button', {
+                            type: 'button',
+                            class: 'paper-icon-button-light bg-refresh-btn',
+                            title: t('refreshRooms'),
+                            'aria-label': t('refreshRooms'),
+                            onclick: () => refreshLobbyData(),
+                        }, icon('refresh'))),
                     state.publicRooms.length
                         ? h('div', null, ...state.publicRooms.map((rm) => h('div', { class: 'bg-row' },
-                            h('div', null,
-                                h('strong', null, rm.currentItem ? rm.currentItem.title : rm.name),
-                                h('div', { style: 'opacity:.75;font-size:.85em;' }, `${rm.joinCode} · ${rm.hostUsername} · ${rm.memberCount} watching`)),
+                            h('div', { class: 'bg-row-main' },
+                                h('div', { class: 'bg-row-title' }, rm.currentItem ? rm.currentItem.title : rm.name),
+                                h('div', { class: 'bg-row-meta' }, `${rm.joinCode} · ${rm.hostUsername} · ${rm.memberCount} watching`)),
                             h('button', {
                                 type: 'button', class: 'emby-button raised button-submit',
-                                onclick: async () => {
-                                    unlockMediaAudio();
-                                    await connectRealtime();
-                                    await sendCommand('join', { code: rm.joinCode, deviceId: getDeviceId() });
-                                },
+                                onclick: () => joinByCode(rm.joinCode),
                             }, h('span', null, t('joinAction'))))))
-                        : h('div', { style: 'opacity:.7;' }, t('noPublicRooms'))),
+                        : h('div', { class: 'bg-empty' }, t('noPublicRooms'))),
                 h('div', { class: 'bg-card' },
-                    h('h3', null, t('continueWatching')),
-                    state.lobbyPicks.length
-                        ? h('div', { class: 'bg-media-grid' }, ...state.lobbyPicks.map((item) => h('button', {
-                            type: 'button', class: 'bg-pick-card',
-                            onclick: () => createPartyForItem(item.Id),
-                        },
-                        h('div', {
-                            class: 'bg-pick-img',
-                            style: 'background-image:url("' + itemImageUrl(item.SeriesId || item.Id, 'Primary') + '")',
-                        }),
-                        h('div', { class: 'bg-pick-title' }, item.SeriesName ? `${item.SeriesName} · ${item.Name}` : item.Name))))
-                        : h('div', { style: 'opacity:.7;' }, t('pickMediaEmpty'))));
+                    h('h3', null, activeSearch ? t('startPartySection') : t('continueWatching')),
+                    h('div', { class: 'bg-search-bar' }, searchInput),
+                    pickCards.length
+                        ? h('div', { class: 'bg-media-grid' }, ...pickCards)
+                        : h('div', { class: 'bg-empty' }, pickEmptyText)));
+
+            if (prevFocusSearch) {
+                const si = root.querySelector('.bg-search-input');
+                if (si) {
+                    si.focus();
+                    const len = si.value.length;
+                    try { si.setSelectionRange(len, len); } catch (e) { /* ignore */ }
+                }
+            }
             return;
         }
 
@@ -1979,8 +2192,7 @@ html.bg-viewer-locked [data-action="skip"] {
         const self = (rm.members || []).find((m) => m.connectionId === state.connectionId);
         const deviceSelect = cfg && cfg.nativeBridge
             ? h('select', {
-                class: 'emby-select',
-                style: 'padding:.45em .7em;border-radius:.3em;background:rgba(128,128,128,.2);color:inherit;border:1px solid rgba(128,128,128,.3);',
+                class: 'emby-select bg-device-select',
                 onchange: (e) => sendCommand('bridgeDevice', { sessionId: e.target.value || null }),
             },
             h('option', { value: '' }, t('noBridge')),
@@ -2019,7 +2231,7 @@ html.bg-viewer-locked [data-action="skip"] {
                 h('div', { class: 'bg-hero-inner' },
                     h('div', { class: 'bg-hero-poster', style: posterStyle }),
                     h('div', { class: 'bg-hero-meta' },
-                        h('div', { style: 'display:flex;gap:.5em;align-items:center;margin-bottom:.4em;flex-wrap:wrap;' },
+                        h('div', { class: 'bg-hero-badges' },
                             h('span', { class: 'bg-hud-code' }, rm.joinCode),
                             h('span', { class: 'bg-badge' }, rm.state.toUpperCase()),
                             h('span', { class: 'bg-badge ok' }, state.transportMode === 'sse' ? t('statusSse') : (state.transportMode === 'ws' ? t('statusWs') : t('statusConnecting')))),
@@ -2050,30 +2262,30 @@ html.bg-viewer-locked [data-action="skip"] {
             h('div', { class: 'bg-grid' },
                 h('div', { class: 'bg-card' },
                     h('h3', null, t('participants', { n: (rm.members || []).length })),
-                    deviceSelect ? h('div', { class: 'bg-row', style: 'margin-bottom:.8em;' },
+                    deviceSelect ? h('div', { class: 'bg-row' },
                         h('span', null, t('tvBridge')), deviceSelect) : null,
                     ...(rm.members || []).map((m) => h('div', { class: 'bg-row' },
-                        h('div', null,
-                            h('strong', null, m.username),
-                            ' ',
-                            h('span', { class: 'bg-badge ' + (m.isHost ? 'host' : '') }, m.isHost ? t('host') : t('viewer')),
-                            m.bridgedDeviceName ? h('span', { class: 'bg-badge', style: 'margin-left:.35em;' }, '📺 ' + m.bridgedDeviceName) : null,
-                            h('div', { style: 'opacity:.72;font-size:.82em;margin-top:.2em;' },
-                                `${m.phase} · ${m.playMethod} · ${m.rttMs || 0} ms`)),
-                        isHost() && !m.isHost ? h('div', { style: 'display:flex;gap:.35em;' },
+                        h('div', { class: 'bg-row-main' },
+                            h('div', { class: 'bg-row-title' },
+                                h('strong', null, m.username),
+                                ' ',
+                                h('span', { class: 'bg-badge ' + (m.isHost ? 'host' : '') }, m.isHost ? icon('star') : null, h('span', null, m.isHost ? t('host') : t('viewer'))),
+                                m.bridgedDeviceName ? h('span', { class: 'bg-badge' }, icon('tv'), h('span', null, m.bridgedDeviceName)) : null),
+                            h('div', { class: 'bg-row-meta' }, `${m.phase} · ${m.playMethod} · ${m.rttMs || 0} ms`)),
+                        isHost() && !m.isHost ? h('div', { class: 'bg-row-actions' },
                             h('button', { type: 'button', class: 'emby-button raised', onclick: () => sendCommand('transferHost', { targetUserId: m.userId }) }, t('makeHost')),
                             h('button', { type: 'button', class: 'emby-button raised', onclick: () => sendCommand('kick', { connectionId: m.connectionId }) }, t('kick'))) : null))),
                 h('div', { class: 'bg-card' },
                     h('h3', null, t('upNext', { n: (rm.queue || []).length })),
                     (rm.queue && rm.queue.length)
-                        ? h('div', null, ...rm.queue.map((q, idx) => h('div', { class: 'bg-row', style: idx === rm.queueIndex ? 'border:1px solid #00a4dc;' : '' },
-                            h('div', { style: 'min-width:0;' },
-                                h('div', { style: 'font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' },
+                        ? h('div', null, ...rm.queue.map((q, idx) => h('div', { class: 'bg-row' + (idx === rm.queueIndex ? ' bg-row-active' : '') },
+                            h('div', { class: 'bg-row-main' },
+                                h('div', { class: 'bg-row-title' },
                                     (q.seasonNumber != null ? `S${String(q.seasonNumber).padStart(2, '0')}E${String(q.episodeNumber || 1).padStart(2, '0')} · ` : '') + q.title)),
-                            isHost() && idx !== rm.queueIndex ? h('div', { style: 'display:flex;gap:.35em;flex:0 0 auto;' },
+                            isHost() && idx !== rm.queueIndex ? h('div', { class: 'bg-row-actions' },
                                 h('button', { type: 'button', class: 'emby-button raised', onclick: () => sendCommand('setItem', { itemId: q.itemId, positionMs: 0 }) }, t('playNow')),
                                 h('button', { type: 'button', class: 'emby-button raised', onclick: () => sendCommand('queueRemove', { index: idx }) }, t('remove'))) : null)))
-                        : h('div', { style: 'opacity:.7;' }, t('noQueue')))));
+                        : h('div', { class: 'bg-empty' }, t('noQueue')))));
     }
 
     // ------------------------------------------------------------------ boot & routing
@@ -2144,6 +2356,12 @@ html.bg-viewer-locked [data-action="skip"] {
 
         window.addEventListener('hashchange', () => setTimeout(uiTick, 60));
         document.addEventListener('viewshow', () => setTimeout(uiTick, 60));
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && state.hudOpen) {
+                state.hudOpen = false;
+                renderVideoOverlays();
+            }
+        });
 
         uiTick();
         handlePendingInvite();

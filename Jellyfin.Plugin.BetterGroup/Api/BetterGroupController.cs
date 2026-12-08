@@ -633,15 +633,20 @@ public sealed class BetterGroupController : ControllerBase
 
     private (Guid? Id, string? Username, bool IsAdmin) CurrentUser()
     {
-        var claim = User.FindFirst("Jellyfin-UserId")?.Value;
-        if (!Guid.TryParse(claim, out var id))
+        var claim = User?.FindFirst("Jellyfin-UserId")?.Value;
+        if (!Guid.TryParse(claim, out var id) || id == Guid.Empty)
         {
             return (null, null, false);
         }
 
         var user = _userManager.GetUserById(id);
-        var isAdmin = User.IsInRole("Administrator");
-        return (id, user?.Username, isAdmin);
+        if (user is null)
+        {
+            return (null, null, false);
+        }
+
+        var isAdmin = User?.IsInRole("Administrator") ?? false;
+        return (id, user.Username, isAdmin);
     }
 
     private ContentResult OkJson(object value) => new()
