@@ -492,7 +492,7 @@
     // ------------------------------------------------------------------ browser app
 
     if (window.__betterGroup) return;
-    window.__betterGroup = { version: '1.1.1', core: rootScope.__betterGroupCore };
+    window.__betterGroup = { version: '1.2.0', core: rootScope.__betterGroupCore };
 
     const ROUTE = 'bettergroup';
     const JOIN_STORAGE_KEY = 'bg_join';
@@ -902,6 +902,28 @@ html.bg-viewer-locked [data-action="skip"] {
         return base.replace(/\/$/, '') + '/BetterGroup/Join/' + encodeURIComponent(code);
     }
 
+    async function copyText(str) {
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(str);
+                return true;
+            }
+        } catch (e) { /* fall back */ }
+        try {
+            const ta = document.createElement('textarea');
+            ta.value = str;
+            ta.setAttribute('readonly', '');
+            ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand('copy');
+            ta.remove();
+            return ok;
+        } catch (e) {
+            return false;
+        }
+    }
+
     function unlockMediaAudio() {
         try {
             const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -959,6 +981,8 @@ html.bg-viewer-locked [data-action="skip"] {
         lobbyPollTimer: null,
         publicRooms: [],
         lastUiSig: '',
+        pendingAutoPlay: null,
+        pendingAutoPlayTimer: null,
     };
 
     const viewerCtrl = new ViewerController({
@@ -1034,11 +1058,12 @@ html.bg-viewer-locked [data-action="skip"] {
         }
         if (state.transportMode === 'sse' && state.connectionId) {
             try {
-                await callApi('BetterGroup/Command', {
+                const res = await callApi('BetterGroup/Command', {
                     method: 'POST',
                     query: { connectionId: state.connectionId },
                     body: msg,
                 });
+                if (res && res.type) handleServerMessage(res);
             } catch (e) {
                 toast(e.message, 'err');
             }
@@ -1058,6 +1083,45 @@ html.bg-viewer-locked [data-action="skip"] {
                     state.ws.send(JSON.stringify({ type: 'ping', t0: nowMonoMs() }));
                 }
             }, i * 120);
+        }
+    }
+
+    async function connectSseFallback(existingTicket) {
+        if (state.sse) return;
+        let ticket = existingTicket;
+        if (!ticket) {
+            try {
+                const ticketRes = await callApi('BetterGroup/Ticket', { method: 'POST', query: { deviceId: getDeviceId() } });
+                ticket = ticketRes.ticket;
+            } catch (e) {
+                scheduleReconnect();
+                return;
+            }
+        }
+        try {
+            const sseUrl = api().getUrl('BetterGroup/Events', { ticket });
+            const es = new EventSource(sseUrl);
+            state.sse = es;
+            es.addEventListener('hello', (ev) => {
+                state.transportMode = 'sse';
+                state.reconnectDelayMs = 1000;
+                const data = JSON.parse(ev.data);
+                handleServerMessage(data);
+                if (state.room) sendCommand('join', { code: state.room.joinCode, deviceId: getDeviceId() });
+                flushPendingCommands();
+                renderLobbyIfActive(true);
+            });
+            es.addEventListener('message', (ev) => {
+                try { handleServerMessage(JSON.parse(ev.data)); } catch (e) { /* ignore */ }
+            });
+            es.onerror = () => {
+                es.close();
+                state.sse = null;
+                state.transportMode = 'disconnected';
+                scheduleReconnect();
+            };
+        } catch (e) {
+            scheduleReconnect();
         }
     }
 
@@ -1081,6 +1145,14 @@ html.bg-viewer-locked [data-action="skip"] {
                 const ws = new WebSocket(wsUrl);
                 state.ws = ws;
                 let opened = false;
+                let fellBack = false;
+                const fallbackNow = () => {
+                    if (fellBack || opened) return;
+                    fellBack = true;
+                    state.ws = null;
+                    state.wsFailures = 2;
+                    connectSseFallback();
+                };
                 ws.onopen = () => {
                     opened = true;
                     state.wsFailures = 0;
@@ -1098,44 +1170,23 @@ html.bg-viewer-locked [data-action="skip"] {
                 };
                 ws.onclose = () => {
                     state.ws = null;
-                    if (!opened) state.wsFailures++;
+                    if (!opened) {
+                        fallbackNow();
+                        return;
+                    }
                     state.transportMode = 'disconnected';
                     scheduleReconnect();
                 };
                 ws.onerror = () => {
-                    if (!opened) state.wsFailures++;
+                    if (!opened) fallbackNow();
                 };
                 return;
             } catch (e) {
-                state.wsFailures++;
+                state.wsFailures = 2;
             }
         }
 
-        // SSE fallback
-        try {
-            const sseUrl = api().getUrl('BetterGroup/Events', { ticket });
-            const es = new EventSource(sseUrl);
-            state.sse = es;
-            es.addEventListener('hello', (ev) => {
-                state.transportMode = 'sse';
-                state.reconnectDelayMs = 1000;
-                const data = JSON.parse(ev.data);
-                handleServerMessage(data);
-                if (state.room) sendCommand('join', { code: state.room.joinCode, deviceId: getDeviceId() });
-                flushPendingCommands();
-            });
-            es.addEventListener('message', (ev) => {
-                try { handleServerMessage(JSON.parse(ev.data)); } catch (e) { /* ignore */ }
-            });
-            es.onerror = () => {
-                es.close();
-                state.sse = null;
-                state.transportMode = 'disconnected';
-                scheduleReconnect();
-            };
-        } catch (e) {
-            scheduleReconnect();
-        }
+        await connectSseFallback(ticket);
     }
 
     function scheduleReconnect() {
@@ -1212,21 +1263,67 @@ html.bg-viewer-locked [data-action="skip"] {
         renderLobbyIfActive(true);
     }
 
-    async function launchPlaybackLocally(itemId, positionMs) {
-        try {
-            await callApi('BetterGroup/LaunchLocal', {
-                method: 'POST',
-                body: { deviceId: getDeviceId(), itemId, positionMs: Math.max(0, positionMs || 0) },
-            });
-        } catch (e) {
-            // Fallback: navigate to details so user can click Play if session isn't active yet
-            if (!currentVideo()) {
-                location.hash = '#/details?id=' + encodeURIComponent(itemId);
-            }
+    function clearPendingAutoPlay() {
+        state.pendingAutoPlay = null;
+        if (state.pendingAutoPlayTimer) {
+            clearInterval(state.pendingAutoPlayTimer);
+            state.pendingAutoPlayTimer = null;
         }
     }
 
+    function tryAutoPlayDetailsPage() {
+        const p = state.pendingAutoPlay;
+        if (!p) return;
+        if (Date.now() > p.expiresAt || !state.room || state.room.state === 'lobby') {
+            clearPendingAutoPlay();
+            return;
+        }
+        const v = currentVideo();
+        if (v && (v.currentSrc || v.src || v.readyState > 0)) {
+            clearPendingAutoPlay();
+            return;
+        }
+        const r = route();
+        if (r.path !== 'details' || normId(r.params.get('id')) !== normId(p.itemId)) return;
+        const page = activePage();
+        if (!page) return;
+        const btn = (p.positionMs <= 1500
+            ? page.querySelector('.mainDetailButtons .btnPlay:not(.hide), .detailButtons .btnPlay:not(.hide), .mainDetailButtons .btnResume:not(.hide), .detailButtons .btnResume:not(.hide)')
+            : page.querySelector('.mainDetailButtons .btnResume:not(.hide), .detailButtons .btnResume:not(.hide), .mainDetailButtons .btnPlay:not(.hide), .detailButtons .btnPlay:not(.hide)'));
+        if (btn && btn.offsetParent !== null) {
+            clearPendingAutoPlay();
+            unlockMediaAudio();
+            btn.click();
+        }
+    }
+
+    async function launchPlaybackLocally(itemId, positionMs) {
+        clearPendingAutoPlay();
+        const targetPos = Math.max(0, positionMs || 0);
+        try {
+            await callApi('BetterGroup/LaunchLocal', {
+                method: 'POST',
+                body: { deviceId: getDeviceId(), itemId, positionMs: targetPos },
+            });
+        } catch (e) { /* details fallback handles clients without WS /socket */ }
+
+        setTimeout(() => {
+            if (!state.room || state.room.state === 'lobby') return;
+            if (!state.room.currentItem || normId(state.room.currentItem.itemId) !== normId(itemId)) return;
+            const v = currentVideo();
+            if (v && (v.currentSrc || v.src || v.readyState > 0)) return;
+            state.pendingAutoPlay = { itemId, positionMs: targetPos, expiresAt: Date.now() + 15000 };
+            const detailsHash = '#/details?id=' + encodeURIComponent(itemId);
+            if (route().path !== 'details' || normId(route().params.get('id')) !== normId(itemId)) {
+                location.hash = detailsHash;
+            }
+            tryAutoPlayDetailsPage();
+            state.pendingAutoPlayTimer = setInterval(tryAutoPlayDetailsPage, 250);
+        }, 900);
+    }
+
     function leaveLocalRoomState() {
+        clearPendingAutoPlay();
         if (state.scheduledStartTimer) {
             clearTimeout(state.scheduledStartTimer);
             state.scheduledStartTimer = null;
@@ -1426,7 +1523,9 @@ html.bg-viewer-locked [data-action="skip"] {
             if (isHost() && state.hostScrubbing) return;
             const targetSec = mediaClock.toVideoTimeSec(state.room.anchorPositionMs || 0, v);
             if (!v.paused) withProgrammaticGuard('pause', () => v.pause());
-            if (!isHost() && Math.abs((v.currentTime || 0) - targetSec) > 0.6) {
+            if (((!isHost() && Math.abs((v.currentTime || 0) - targetSec) > 0.6)
+                || (isHost() && (state.room.anchorPositionMs || 0) > 0 && Math.abs((v.currentTime || 0) - targetSec) > 1.5))
+                && nowMonoMs() > state.programmaticSeekUntil - 500) {
                 state.programmaticSeekUntil = nowMonoMs() + 2500;
                 withProgrammaticGuard('seek', () => { v.currentTime = targetSec; });
             }
@@ -1734,7 +1833,12 @@ html.bg-viewer-locked [data-action="skip"] {
         if (state.room && isHost()) {
             if (!existingQueue) {
                 insert(detailIconButton('bg-detail-queue-btn', 'playlist_add', t('queueInGroup'), async () => {
-                    await sendCommand('queueAdd', { itemId });
+                    const targetId = await resolvePlayableItemId(itemId, null);
+                    if (!targetId) {
+                        toast(t('noPlayableEpisode'), 'err');
+                        return;
+                    }
+                    await sendCommand('queueAdd', { itemId: targetId });
                     toast(t('queuedNotice'));
                 }));
             }
@@ -1744,9 +1848,26 @@ html.bg-viewer-locked [data-action="skip"] {
     }
 
     async function resolvePlayableItemId(itemId, itemType) {
-        if (itemType !== 'Series') return itemId;
         const client = api();
         const uid = client.getCurrentUserId();
+        let resolvedType = itemType;
+        let seriesId = itemId;
+        if (!resolvedType) {
+            try {
+                const details = await client.getJSON(client.getUrl('Users/' + uid + '/Items/' + itemId));
+                resolvedType = details && details.Type;
+                if (details && details.SeriesId) seriesId = details.SeriesId;
+            } catch (e) { /* fall back to raw id */ }
+        }
+        if (resolvedType === 'Season') {
+            try {
+                const eps = await client.getJSON(client.getUrl('Shows/' + seriesId + '/Episodes', { UserId: uid, SeasonId: itemId, Limit: 1 }));
+                const ep = eps && eps.Items && eps.Items[0];
+                if (ep && ep.Id) return ep.Id;
+            } catch (e) { /* ignore */ }
+            return null;
+        }
+        if (resolvedType !== 'Series') return itemId;
         try {
             const nextUp = await client.getJSON(client.getUrl('Shows/NextUp', { UserId: uid, SeriesId: itemId, Limit: 1 }));
             const nextItem = nextUp && nextUp.Items && nextUp.Items[0];
@@ -1763,14 +1884,11 @@ html.bg-viewer-locked [data-action="skip"] {
     async function createPartyForItem(itemId, itemType) {
         unlockMediaAudio();
         try {
-            let targetId = itemId;
-            if (itemType === 'Series') {
-                toast(t('loadingEpisode'));
-                targetId = await resolvePlayableItemId(itemId, itemType);
-                if (!targetId) {
-                    toast(t('noPlayableEpisode'), 'err');
-                    return;
-                }
+            toast(t('loadingEpisode'));
+            const targetId = await resolvePlayableItemId(itemId, itemType || null);
+            if (!targetId) {
+                toast(t('noPlayableEpisode'), 'err');
+                return;
             }
             const room = await callApi('BetterGroup/Rooms', {
                 method: 'POST',
@@ -1779,7 +1897,7 @@ html.bg-viewer-locked [data-action="skip"] {
             state.room = room;
             await connectRealtime();
             await sendCommand('join', { code: room.joinCode, deviceId: getDeviceId() });
-            try { await navigator.clipboard.writeText(inviteUrlFor(room.joinCode)); toast(t('inviteCopied')); } catch (e) { /* ignore */ }
+            if (await copyText(inviteUrlFor(room.joinCode))) toast(t('inviteCopied'));
             location.hash = '#/' + ROUTE;
         } catch (e) {
             toast(e.message, 'err');
@@ -2242,7 +2360,7 @@ html.bg-viewer-locked [data-action="skip"] {
                             h('button', {
                                 type: 'button', class: 'emby-button raised',
                                 onclick: async () => {
-                                    try { await navigator.clipboard.writeText(inviteUrlFor(rm.joinCode)); toast(t('inviteCopied')); } catch (e) { /* ignore */ }
+                                    if (await copyText(inviteUrlFor(rm.joinCode))) toast(t('inviteCopied'));
                                 },
                             }, icon('share'), h('span', null, t('copyInvite'))),
                             h('button', {
@@ -2324,6 +2442,7 @@ html.bg-viewer-locked [data-action="skip"] {
         updateRoleBodyClasses();
         renderVideoOverlays();
         renderLobbyIfActive(false);
+        tryAutoPlayDetailsPage();
     }
 
     async function boot() {
@@ -2354,7 +2473,7 @@ html.bg-viewer-locked [data-action="skip"] {
             }
         }, 15000);
 
-        window.addEventListener('hashchange', () => setTimeout(uiTick, 60));
+        window.addEventListener('hashchange', () => setTimeout(() => { uiTick(); handlePendingInvite(); }, 60));
         document.addEventListener('viewshow', () => setTimeout(uiTick, 60));
         window.addEventListener('keydown', (e) => {
             if (e.key === 'Escape' && state.hudOpen) {
