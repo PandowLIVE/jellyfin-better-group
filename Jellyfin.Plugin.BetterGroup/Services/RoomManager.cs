@@ -334,6 +334,11 @@ public sealed class RoomManager
         try
         {
             EnsureHost(room, callerUserId);
+            if (room.CurrentItem is null)
+            {
+                throw new InvalidOperationException("Select a movie or episode before starting playback.");
+            }
+
             var now = _clock.UtcNowMs;
             var pos = positionMs ?? CurrentTargetPositionLocked(room, now);
             room.Epoch++;
@@ -367,6 +372,11 @@ public sealed class RoomManager
         try
         {
             EnsureHost(room, callerUserId);
+            if (room.CurrentItem is null)
+            {
+                throw new InvalidOperationException("Select a movie or episode before starting playback.");
+            }
+
             var now = _clock.UtcNowMs;
             var pos = positionMs ?? CurrentTargetPositionLocked(room, now);
             room.Epoch++;
@@ -395,6 +405,11 @@ public sealed class RoomManager
         try
         {
             EnsureHost(room, callerUserId);
+            if (room.CurrentItem is null)
+            {
+                throw new InvalidOperationException("Select a movie or episode before starting playback.");
+            }
+
             var now = _clock.UtcNowMs;
             var clamped = Math.Max(0, positionMs);
             if (room.State == RoomState.Paused || room.State == RoomState.Lobby)
@@ -822,10 +837,77 @@ public sealed class RoomManager
         if (match is not null && itemToLaunch is not null && roomState != RoomState.Lobby)
         {
             await _sessionBridge.StartPlaybackAsync(match.SessionId, itemToLaunch.ItemId, startPos, ct).ConfigureAwait(false);
+            if (roomState != RoomState.Playing)
+            {
+                await _sessionBridge.SyncPlaystateAsync(match.SessionId, roomState, startPos, ct).ConfigureAwait(false);
+            }
         }
 
         await BroadcastSnapshotAsync(room, snap, ct).ConfigureAwait(false);
         return snap;
+    }
+
+    /// <summary>
+    /// Validates whether a user is allowed to launch local playback via /BetterGroup/LaunchLocal.
+    /// Blocks launching while a room is still in Lobby (host has not started playback yet),
+    /// and prevents non-host viewers from launching an item other than the room's current item.
+    /// </summary>
+    public async Task<(bool Allowed, string? Reason)> ValidateLaunchPlaybackAsync(
+        Guid userId,
+        Guid itemId,
+        string? joinCode = null,
+        CancellationToken ct = default)
+    {
+        GroupRoom? room = null;
+        if (!string.IsNullOrWhiteSpace(joinCode))
+        {
+            _roomsByCode.TryGetValue(NormalizeCode(joinCode), out room);
+        }
+
+        if (room is null)
+        {
+            foreach (var candidate in _roomsByCode.Values)
+            {
+                await candidate.Gate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (candidate.Members.Values.Any(m => m.UserId == userId))
+                    {
+                        room = candidate;
+                        break;
+                    }
+                }
+                finally
+                {
+                    candidate.Gate.Release();
+                }
+            }
+        }
+
+        if (room is null)
+        {
+            return (true, null);
+        }
+
+        await room.Gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (room.State == RoomState.Lobby)
+            {
+                return (false, "Playback has not been started by the group host yet.");
+            }
+
+            if (room.HostUserId != userId && (room.CurrentItem is null || room.CurrentItem.ItemId != itemId))
+            {
+                return (false, "Only the group host can choose what to play.");
+            }
+
+            return (true, null);
+        }
+        finally
+        {
+            room.Gate.Release();
+        }
     }
 
     public async Task<RoomSnapshot> TransferHostAsync(string joinCode, Guid callerUserId, Guid targetUserId, CancellationToken ct = default)

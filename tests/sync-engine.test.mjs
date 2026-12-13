@@ -10,6 +10,10 @@ const {
     computeGentlePlaybackRate,
     chooseSyncAction,
     isBlockedViewerSeekKey,
+    isBlockedViewerPlayKey,
+    canStartOrJoinPlayback,
+    canShowSkipIntro,
+    isSkipSegmentFetchUrl,
     ViewerController,
     MIN_RATE,
     MAX_RATE,
@@ -283,4 +287,76 @@ test('Host playback is authoritative: never force-unpaused or snapped back durin
     });
     assert.equal(hostReanchor.action, 'reanchorHost');
     assert.equal(hostReanchor.targetMs, 31_000);
+});
+
+test('Viewers cannot start playback until the group host starts it', () => {
+    const lobbyRoom = {
+        state: 'lobby',
+        currentItem: { itemId: 'm1' },
+        anchorPositionMs: 0,
+        anchorServerTimeMs: 0,
+        playbackSpeed: 1.0,
+    };
+    const preparingRoom = { ...lobbyRoom, state: 'preparing' };
+    const playingRoom = { ...lobbyRoom, state: 'playing' };
+    const pausedRoom = { ...lobbyRoom, state: 'paused' };
+
+    // Lobby CTA gating: only host can start in lobby; viewers can join only after host starts
+    assert.equal(canStartOrJoinPlayback(lobbyRoom, false), false);
+    assert.equal(canStartOrJoinPlayback(lobbyRoom, true), true);
+    assert.equal(canStartOrJoinPlayback(preparingRoom, false), true);
+    assert.equal(canStartOrJoinPlayback(playingRoom, false), true);
+    assert.equal(canStartOrJoinPlayback(pausedRoom, false), true);
+
+    // Sync engine pauses any unpaused viewer video while room is in lobby
+    assert.equal(chooseSyncAction({ room: lobbyRoom, isHost: false, isPaused: false, serverNowMs: 0, mediaTimeMs: 0 }).action, 'pause');
+    assert.equal(chooseSyncAction({ room: lobbyRoom, isHost: false, isPaused: true, serverNowMs: 0, mediaTimeMs: 0 }).action, 'none');
+    assert.equal(chooseSyncAction({ room: lobbyRoom, isHost: true, isPaused: false, serverNowMs: 0, mediaTimeMs: 0 }).action, 'none');
+
+    // ViewerController blocks viewer play attempts when room is not playing
+    const sent = [];
+    const viewer = new ViewerController({
+        isHost: false,
+        onRoomCommand: (type, payload) => sent.push({ type, payload }),
+    });
+    assert.equal(viewer.handleUserPlay(0, 'lobby').scope, 'blocked');
+    assert.equal(viewer.handleUserPlay(0, 'preparing').scope, 'blocked');
+    assert.equal(viewer.handleUserPlay(0, 'paused').scope, 'blocked');
+    assert.equal(viewer.handleUserPlay(0, 'buffering').scope, 'blocked');
+    assert.equal(sent.length, 0);
+    assert.equal(viewer.handleUserPlay(0, 'playing').scope, 'localResync');
+
+    // Host play in lobby triggers 'start'
+    const hostSent = [];
+    const host = new ViewerController({
+        isHost: true,
+        onRoomCommand: (type, payload) => hostSent.push({ type, payload }),
+    });
+    assert.equal(host.handleUserPlay(0, 'lobby').scope, 'room');
+    assert.deepEqual(hostSent.map((s) => s.type), ['start']);
+
+    // Viewer play keys are blocked in lobby/paused/preparing and allowed when room is playing or in inputs
+    assert.equal(isBlockedViewerPlayKey({ key: ' ' }, 'lobby'), true);
+    assert.equal(isBlockedViewerPlayKey({ key: 'k' }, 'lobby'), true);
+    assert.equal(isBlockedViewerPlayKey({ key: 'MediaPlay' }, 'paused'), true);
+    assert.equal(isBlockedViewerPlayKey({ key: ' ' }, 'preparing'), true);
+    assert.equal(isBlockedViewerPlayKey({ key: ' ' }, 'playing'), false);
+    assert.equal(isBlockedViewerPlayKey({ key: ' ' }, 'lobby', false), true);
+    assert.equal(isBlockedViewerPlayKey({ key: ' ', target: { tagName: 'INPUT' } }, 'lobby'), false);
+});
+
+test('Skip intro button and segment fetches are only available for the group host', () => {
+    const activeRoom = { state: 'playing', currentItem: { itemId: 'ep1' } };
+
+    // Only group host (or solo user not in a room) can see Skip Intro
+    assert.equal(canShowSkipIntro(null, false), true);
+    assert.equal(canShowSkipIntro(activeRoom, true), true);
+    assert.equal(canShowSkipIntro(activeRoom, false), false);
+
+    // MediaSegments / Intro Skipper fetch URL detection
+    assert.equal(isSkipSegmentFetchUrl('https://jf.example/MediaSegments/abc123?IncludeSegmentTypes=Intro'), true);
+    assert.equal(isSkipSegmentFetchUrl('/Episode/abc123/IntroSkipperSegments'), true);
+    assert.equal(isSkipSegmentFetchUrl('/Episode/abc123/IntroTimestamps?api_key=xyz'), true);
+    assert.equal(isSkipSegmentFetchUrl('/Sessions/Playing/Progress'), false);
+    assert.equal(isSkipSegmentFetchUrl('/Items/abc123/PlaybackInfo'), false);
 });

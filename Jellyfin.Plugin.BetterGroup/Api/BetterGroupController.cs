@@ -288,7 +288,7 @@ public sealed class BetterGroupController : ControllerBase
         return OkJson(new { devices });
     }
 
-    public sealed record LaunchLocalRequest(string DeviceId, Guid ItemId, double PositionMs);
+    public sealed record LaunchLocalRequest(string DeviceId, Guid ItemId, double PositionMs, string? JoinCode = null);
 
     [HttpPost("LaunchLocal")]
     [Authorize]
@@ -308,6 +308,12 @@ public sealed class BetterGroupController : ControllerBase
         if (!_catalog.CanUserAccessItem(userId.Value, req.ItemId))
         {
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "Access denied." });
+        }
+
+        var (allowed, reason) = await _rooms.ValidateLaunchPlaybackAsync(userId.Value, req.ItemId, req.JoinCode, ct).ConfigureAwait(false);
+        if (!allowed)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = reason ?? "Only the group host can start playback." });
         }
 
         await _sessionBridge.LaunchOnWebSessionAsync(userId.Value, req.DeviceId, req.ItemId, req.PositionMs, ct).ConfigureAwait(false);

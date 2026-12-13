@@ -442,4 +442,51 @@ public sealed class RoomManagerTests
         await mgr.TickAsync();
         Assert.Null(await mgr.GetSnapshotAsync(room2.JoinCode));
     }
+
+    [Fact]
+    public async Task ValidateLaunchPlayback_BlocksUsersUntilHostStartsAndBlocksViewerWrongItem()
+    {
+        var (mgr, _, catalog, _) = CreateHarness();
+        var hostId = Guid.NewGuid();
+        var viewerId = Guid.NewGuid();
+        var movie1 = Guid.NewGuid();
+        var movie2 = Guid.NewGuid();
+        catalog.Items[movie1] = new MediaQueueItem(movie1, "Movie 1", null, null, null, 5_000_000_000, null, null);
+        catalog.Items[movie2] = new MediaQueueItem(movie2, "Movie 2", null, null, null, 5_000_000_000, null, null);
+
+        var room = await mgr.CreateRoomAsync(hostId, "Host", movie1, null, true);
+        await mgr.JoinRoomAsync(room.JoinCode, "c-host", hostId, "Host", "d1");
+        await mgr.JoinRoomAsync(room.JoinCode, "c-view", viewerId, "Viewer", "d2");
+
+        // While in Lobby, neither viewer nor host can launch playback before StartAsync
+        var viewerLobby = await mgr.ValidateLaunchPlaybackAsync(viewerId, movie1, room.JoinCode);
+        Assert.False(viewerLobby.Allowed);
+
+        var viewerLobbyNoCode = await mgr.ValidateLaunchPlaybackAsync(viewerId, movie1);
+        Assert.False(viewerLobbyNoCode.Allowed);
+
+        var hostLobby = await mgr.ValidateLaunchPlaybackAsync(hostId, movie1, room.JoinCode);
+        Assert.False(hostLobby.Allowed);
+
+        // Viewer reporting ready or detaching in Lobby cannot transition room out of Lobby
+        var afterReady = await mgr.ReportMemberReadyAsync(room.JoinCode, "c-view", room.Epoch, 0);
+        Assert.Equal("lobby", afterReady.State);
+        var afterDetach = await mgr.SetMemberDetachedAsync(room.JoinCode, "c-view", true);
+        Assert.Equal("lobby", afterDetach!.State);
+
+        // Once Host starts playback, launching the room's item is allowed for both Host and Viewer
+        await mgr.SetMemberDetachedAsync(room.JoinCode, "c-view", false);
+        var started = await mgr.StartAsync(room.JoinCode, hostId, 0);
+        Assert.Equal("preparing", started.State);
+
+        var viewerStarted = await mgr.ValidateLaunchPlaybackAsync(viewerId, movie1, room.JoinCode);
+        Assert.True(viewerStarted.Allowed);
+
+        var hostStarted = await mgr.ValidateLaunchPlaybackAsync(hostId, movie1, room.JoinCode);
+        Assert.True(hostStarted.Allowed);
+
+        // Viewer still cannot launch a different item while in the group
+        var viewerWrongItem = await mgr.ValidateLaunchPlaybackAsync(viewerId, movie2, room.JoinCode);
+        Assert.False(viewerWrongItem.Allowed);
+    }
 }
